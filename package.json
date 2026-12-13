@@ -1,10 +1,14 @@
 {
   "name": "machine-facts-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "把机器说明拆成小节、用 MCP 工具给 agent 查与记的零依赖服务",
   "type": "module",
   "bin": { "machine-facts": "./server.mjs" },
-  "scripts": { "smoke": "node smoke.mjs" },
+  "scripts": {
+    "test": "node --test tests/",
+    "smoke": "node smoke.mjs",
+    "doctor": "node doctor.mjs"
+  },
   "engines": { "node": ">=18" }
 }
