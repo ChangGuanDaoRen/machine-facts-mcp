@@ -1,0 +1,9 @@
+# 真正的数据文件不进仓库：小节内容属于使用者的机器信息
+references/*.md
+!references/README.md
+
+# 运行时杂项
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
