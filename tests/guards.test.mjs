@@ -541,6 +541,49 @@ test('读取竞态：连续 200 次失败读取不泄漏句柄', () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+/* ------------------------------------------- 读取复核本身失败（V1.3.2 回归） */
+
+test('读取复核：读完后的第二次 fstat 失败 → io_error，不返回正文、hash 或字节数，且 fd 已关闭', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, '# core（复核：2026-01-01）\n' + 'F'.repeat(40));
+
+  // 确定性注入：第 1 次 fstat（读前）走真实实现，第 2 次（读后复核）直接报错。
+  const originalFstat = fs.fstatSync;
+  let calls = 0;
+  fs.fstatSync = function patched(fd, ...rest) {
+    calls += 1;
+    if (calls === 1) return originalFstat.call(fs, fd, ...rest);
+    const error = new Error('模拟 fstat 失败');
+    error.code = 'EIO';
+    throw error;
+  };
+  let thrown = null;
+  let result = null;
+  try {
+    result = readSectionText(ref, 'core');
+  } catch (error) {
+    thrown = error;
+  } finally {
+    fs.fstatSync = originalFstat;
+  }
+
+  assert.equal(calls, 2, '注入没生效：第二次 fstat 没被调用');
+  assert.equal(result, null, 'fstat 失败后仍然返回了正常读取结果');
+  assert.ok(thrown instanceof ToolError, '抛出的不是 ToolError');
+  assert.equal(thrown.code, 'io_error');
+  assert.match(thrown.message, /复核文件状态失败/);
+  // 失败时不得夹带读取结果
+  assert.equal(thrown.text, undefined);
+  assert.equal(thrown.hash, undefined);
+  assert.equal(thrown.bytesRead, undefined);
+  assert.equal(thrown.stat, undefined);
+  // 异常路径也关 fd：Windows 上有遗留句柄时改名会失败
+  fs.renameSync(file, file + '.moved');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test('machine_search 与 machine_get 正常读取返回有效结果', async (t) => {
   const root = makeRoot(t, 'racetool');
   const file = path.join(root, 'references', 'core.md');
