@@ -10,12 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER = new URL('./server.mjs', import.meta.url);
-// 有 package.json 就用它；单独拷到工具目录（没有 package.json）时退回服务自带版本号
+// 有 package.json 就用它；单独拷到工具目录（没有 package.json）时退回服务自带版本号。
+// 只有「文件不存在」才回退：JSON 写坏了、权限不对这类问题必须暴露出来，不能静默用另一个版本号。
 const EXPECTED_VERSION = await (async () => {
   try {
     return JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
-  } catch {
-    return (await import('./server.mjs')).SERVER_VERSION;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return (await import('./server.mjs')).SERVER_VERSION;
+    throw error;
   }
 })();
 
