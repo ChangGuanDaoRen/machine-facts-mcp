@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   resolveConfig, ConfigError, parseVerified, parseFactLine, looksLikeFactLine, firstLineTitle,
-  daysBetween, today, isIsoDate, isProcessAlive, readLockOwner, lockPathOf, MAX_SECTION_BYTES,
+  daysBetween, today, readSectionText, inspectLock, MAX_SECTION_BYTES,
   MAX_REASONABLE_BYTES, ORPHAN_TMP_MS, KINDS,
 } from './server.mjs';
 
@@ -57,21 +57,25 @@ function checkSection(config, section, now) {
   }
 
   const size = lstat.size;
-  if (size > MAX_SECTION_BYTES) {
-    out.push(check('ERROR', 'too_large', section, size + ' 字节，超过读取上限 ' + MAX_SECTION_BYTES + '，服务会拒绝读写'));
-    return { out, exists: true, size, skippedBody: true };
-  }
-  if (size > MAX_REASONABLE_BYTES) {
+  if (size > MAX_REASONABLE_BYTES && size <= MAX_SECTION_BYTES) {
     out.push(check('WARN', 'huge', section, size + ' 字节，偏大（提醒阈值 ' + MAX_REASONABLE_BYTES + '），考虑拆分'));
   }
 
-  let text;
+  // 与 MCP 工具走同一套有界读取：打开后就定大小，最多读 maxBytes + 1 字节，
+  // 不会出现「stat 之后文件突然变大就无上限读进内存」
+  let read;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    read = readSectionText(config.ref, section, { maxBytes: MAX_SECTION_BYTES });
   } catch (error) {
-    out.push(check('ERROR', 'unreadable', section, '读取失败：' + error.code));
-    return { out, exists: true, size };
+    const code = error.code === 'too_large' ? 'too_large' : (error.code || 'io_error');
+    out.push(check('ERROR', code, section, error.message || '读取失败'));
+    return { out, exists: true, size, skippedBody: true };
   }
+  if (!read.exists) {
+    out.push(check('WARN', 'missing', section, '文件在检查过程中消失（可跑 machine_init 创建）'));
+    return { out, exists: false };
+  }
+  const text = read.text;
 
   const first = (text.split(/\r?\n/, 1)[0] ?? '').replace(/^\uFEFF/, '');
   const isEmpty = text.trim() === '';
@@ -129,7 +133,7 @@ function checkSection(config, section, now) {
   return { out, exists: true, size };
 }
 
-/** 残留锁与残留临时文件。 */
+/** 锁与残留临时文件：只报告，绝不删除或移动。 */
 function checkLeftovers(config) {
   const out = [];
   let entries;
@@ -143,24 +147,21 @@ function checkLeftovers(config) {
     const full = path.join(config.ref, name);
     if (name.startsWith('.') && name.endsWith('.lock')) {
       const section = name.slice(1, -'.lock'.length);
-      let st;
-      try { st = fs.lstatSync(full); } catch { continue; }
-      if (!st.isDirectory()) {
-        out.push(check('ERROR', 'broken_lock', section, '锁「' + name + '」不是目录，服务会一直等锁超时；确认没有进程在写后手工删除'));
+      const info = inspectLock(full);
+      if (info.state === 'absent') continue;
+      if (info.state === 'broken') {
+        out.push(check('ERROR', 'broken_lock', section, '锁「' + name + '」不是目录（' + info.reason + '），服务会一直等到超时；确认没有进程在写该小节后手工删除'));
         continue;
       }
-      const owner = readLockOwner(full);
-      const age = Math.round((now - st.mtimeMs) / 1000);
-      if (!owner) {
-        out.push(check('WARN', 'orphan_lock', section, '锁目录里没有可读的 owner.json（创建中途被杀），已闲置 ' + age + ' 秒'));
-      } else if (isProcessAlive(owner.pid)) {
-        out.push(check('INFO', 'active_lock', section, '正在被 pid ' + owner.pid + ' 持有（' + age + ' 秒前活动）'));
+      if (info.state === 'active') {
+        out.push(check('INFO', 'active_lock', section, '正在被 pid ' + info.owner.pid + ' 持有（' + info.ageSeconds + ' 秒前活动）'));
+      } else if (info.state === 'stale') {
+        out.push(check('WARN', 'stale_lock', section, '持有者 pid ' + info.owner.pid + ' 已不存在，残留锁不会自动回收：确认没有进程在写该小节后，手工删除 ' + name));
       } else {
-        out.push(check('WARN', 'stale_lock', section, '残留锁：持有者 pid ' + owner.pid + ' 已不存在，下次写入会自动回收'));
+        out.push(check('WARN', 'orphan_lock', section, '锁目录里没有可用的 owner.json（' + info.reason + '，' + info.ageSeconds + ' 秒前活动）：确认没有进程在写该小节后，手工删除 ' + name));
       }
-      // 锁目录里的临时文件
       for (const inner of safeReaddir(full)) {
-        if (inner === 'payload.tmp') out.push(check('INFO', 'tmp_in_lock', section, '锁目录里有未完成的临时文件（写入中途被杀，随锁一起回收）'));
+        if (inner === 'payload.tmp') out.push(check('INFO', 'tmp_in_lock', section, '锁目录里有未完成的临时文件（写入中途被杀，随锁一起留给人工确认）'));
       }
       continue;
     }
@@ -170,9 +171,16 @@ function checkLeftovers(config) {
       const age = now - st.mtimeMs;
       const level = age > ORPHAN_TMP_MS ? 'WARN' : 'INFO';
       out.push(check(level, 'tmp_file', null, '残留临时文件 ' + name + '（' + Math.round(age / 1000) + ' 秒未动）'));
+      continue;
     }
-    if (name.includes('.claim-')) {
-      out.push(check('WARN', 'claim_leftover', null, '锁隔离目录 ' + name + ' 没清干净，确认没有进程在写后手工删除'));
+    if (name.startsWith('.') && name.includes('.claim-')) {
+      // v1.2 及更早版本的锁隔离目录名；现在不再产生，历史残留只提示
+      out.push(check('INFO', 'legacy_claim', null, '旧版锁隔离目录 ' + name + '（现在的版本不再产生），确认无进程在写后可手工删除'));
+      continue;
+    }
+    if (name.startsWith('.') && !name.endsWith('.md')) {
+      out.push(check('INFO', 'unknown_dotfile', null, '数据目录里的未知隐藏文件 ' + name + '，服务不会读写它'));
+      continue;
     }
   }
   return out;
@@ -256,9 +264,9 @@ function main() {
   line('Unknown kind:', byCode('unknown_kind'));
   line('Bad fact line:', byCode('bad_fact_line'));
   line('Symlinks:', byCode('symlink'));
-  line('Stale locks:', [...byCode('stale_lock'), ...byCode('orphan_lock')]);
+  line('Stale/orphan locks:', [...byCode('stale_lock'), ...byCode('orphan_lock')]);
   line('Broken locks:', byCode('broken_lock'));
-  line('Leftover tmp:', [...byCode('tmp_file'), ...byCode('claim_leftover')]);
+  line('Leftover tmp:', byCode('tmp_file'));
   console.log('');
 
   const ordered = [...results].sort((a, b) => LEVELS[a.level] - LEVELS[b.level]);
@@ -272,7 +280,7 @@ function main() {
   console.log('');
   console.log('提示：缺节可以补跑 machine_init；过期/未复核的节要人工复核后改首行日期；');
   console.log('      重复记录请人工确认后删掉多余的那行（工具只追加，不会替你删）；');
-  console.log('      残留锁由下一次写入自动回收，doctor 不会自动删任何东西。');
+  console.log('      残留锁不会自动回收：确认没有进程在写该小节后，手工删掉 references/.<小节>.lock 目录。');
 
   process.exit(status === 'OK' ? 0 : status === 'WARN' ? 1 : 2);
 }

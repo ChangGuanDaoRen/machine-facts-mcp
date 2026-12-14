@@ -111,23 +111,49 @@ test('异常大文件：先 stat 再决定读，超上限不读正文', (t) => {
   const hit = find(report, 'too_large', 'core');
   assert.equal(hit.length, 1);
   assert.equal(hit[0].level, 'ERROR');
-  assert.equal(report.sections.find((s) => s.section === 'core').skippedBody, undefined);
+  // 超上限时不读正文，但 doctor 仍会标出该节存在
+  assert.equal(report.sections.find((s) => s.section === 'core').exists, true);
 });
 
-test('残留锁与残留临时文件：只报告，不删除', (t) => {
+test('锁分类：active / stale / orphan / broken 各自报对，且一个都不删', (t) => {
   const { root, ref } = makeRoot(t);
-  write(ref, 'core', '# core（复核：2026-12-01）\n');
-  const lock = path.join(ref, '.core.lock');
-  fs.mkdirSync(lock);
-  fs.writeFileSync(path.join(lock, 'owner.json'), '{"pid":999999}', 'utf8');
+  for (const name of ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects']) {
+    write(ref, name, '# ' + name + '（复核：2026-12-01）\n');
+  }
+  const mk = (section, ownerJson) => {
+    const dir = path.join(ref, '.' + section + '.lock');
+    fs.mkdirSync(dir);
+    if (ownerJson !== null) fs.writeFileSync(path.join(dir, 'owner.json'), ownerJson, 'utf8');
+    return dir;
+  };
+  const activeLock = mk('core', JSON.stringify({ pid: process.pid, token: 'alive' }));
+  const staleLock = mk('tools', JSON.stringify({ pid: 999999, token: 'dead' }));
+  const orphanLock = mk('network', null);
+  const invalidLock = mk('pitfalls', '{坏 json');
+  fs.writeFileSync(path.join(ref, '.mcp.lock'), '我不是目录', 'utf8');
   fs.writeFileSync(path.join(ref, '.mf-tmp-9-dead.tmp'), 'x', 'utf8');
-  fs.writeFileSync(path.join(ref, '.tools.lock'), '我不是目录', 'utf8');
+  fs.writeFileSync(path.join(staleLock, 'payload.tmp'), '半截', 'utf8');
+
   const report = runDoctor({ MACHINE_ROOT: root });
-  assert.equal(find(report, 'stale_lock', 'core').length, 1);
+  assert.equal(find(report, 'active_lock', 'core').length, 1);
+  assert.equal(find(report, 'active_lock', 'core')[0].level, 'INFO');
+  assert.equal(find(report, 'stale_lock', 'tools').length, 1);
+  assert.equal(find(report, 'stale_lock', 'tools')[0].level, 'WARN');
+  assert.equal(find(report, 'orphan_lock', 'network').length, 1);
+  assert.equal(find(report, 'orphan_lock', 'pitfalls').length, 1);
+  assert.equal(find(report, 'broken_lock', 'mcp').length, 1);
+  assert.equal(find(report, 'broken_lock', 'mcp')[0].level, 'ERROR');
+  assert.equal(find(report, 'tmp_in_lock', 'tools').length, 1);
   assert.equal(find(report, 'tmp_file').length, 1);
-  assert.equal(find(report, 'broken_lock', 'tools').length, 1);
-  assert.equal(fs.existsSync(lock), true, 'doctor 不该删锁');
-  assert.equal(fs.existsSync(path.join(ref, '.tools.lock')), true);
+  // 报告里要写清楚「不会自动回收，要人工删」
+  assert.match(find(report, 'stale_lock', 'tools')[0].message, /不会自动回收/);
+  assert.match(find(report, 'stale_lock', 'tools')[0].message, /手工删除/);
+
+  for (const dir of [activeLock, staleLock, orphanLock, invalidLock]) {
+    assert.equal(fs.existsSync(dir), true, 'doctor 删了锁：' + dir);
+  }
+  assert.equal(fs.existsSync(path.join(ref, '.mcp.lock')), true);
+  assert.equal(fs.existsSync(path.join(staleLock, 'payload.tmp')), true);
 });
 
 test('符号链接越界：报告为 ERROR', (t) => {
@@ -169,4 +195,21 @@ test('CLI：退出码 0 / 1 / 2 / 3 与输出', (t) => {
   assert.equal(run({ MACHINE_ROOT: err.root }).status, 2);
 
   assert.equal(run({ MACHINE_ROOT: clean.root, MACHINE_STALE_DAYS: 'abc' }).status, 3);
+});
+
+test('旧版残留与未知隐藏文件：只提示，不动', (t) => {
+  const { root, ref } = makeRoot(t);
+  for (const name of ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects']) {
+    write(ref, name, '# ' + name + '（复核：' + new Date().toISOString().slice(0, 10) + '）\n');
+  }
+  const claim = path.join(ref, '.core.lock.claim-123-abcd');
+  fs.mkdirSync(claim);
+  fs.writeFileSync(path.join(ref, '.奇怪.txt'), 'x', 'utf8');
+  const report = runDoctor({ MACHINE_ROOT: root });
+  assert.equal(find(report, 'legacy_claim').length, 1);
+  assert.equal(find(report, 'legacy_claim')[0].level, 'INFO');
+  assert.equal(find(report, 'unknown_dotfile').length, 1);
+  assert.equal(fs.existsSync(claim), true);
+  assert.equal(fs.existsSync(path.join(ref, '.奇怪.txt')), true);
+  assert.equal(report.status, 'OK');
 });
