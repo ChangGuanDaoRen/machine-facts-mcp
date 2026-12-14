@@ -10,7 +10,7 @@ import {
   isIsoDate, daysBetween, today, parseVerified, firstLineTitle,
   formatFactLine, parseFactLine, findDuplicate,
   normalizeSection, validateFactArgs,
-  withSectionLock, writeAtomic, SERVER_VERSION,
+  withSectionLock, writeAtomic, SERVER_VERSION, readLockOwner,
 } from '../server.mjs';
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mf-facts-'));
@@ -82,10 +82,16 @@ test('firstLineTitle：去掉 # 和复核括号', () => {
 test('事实行：格式与解析互逆，老格式也能读', () => {
   const line = formatFactLine({ date: '2026-12-13', kind: 'measured', fact: 'Node 26', source: 'node --version' });
   assert.equal(line, '- 2026-12-13 [measured] Node 26（来源：node --version）');
-  assert.deepEqual(parseFactLine(line), { date: '2026-12-13', kind: 'measured', fact: 'Node 26', source: 'node --version' });
+  assert.deepEqual(parseFactLine(line), { date: '2026-12-13', kind: 'measured', fact: 'Node 26', source: 'node --version', hasSource: true });
 
   const legacy = '- 2026-12-13 Node 26（来源：node --version）';
-  assert.deepEqual(parseFactLine(legacy), { date: '2026-12-13', kind: null, fact: 'Node 26', source: 'node --version' });
+  assert.deepEqual(parseFactLine(legacy), { date: '2026-12-13', kind: null, fact: 'Node 26', source: 'node --version', hasSource: true });
+  assert.equal(parseFactLine('- 2026-12-13 [measured] 没来源').hasSource, false);
+  // 来源里带括号（真实数据里很常见，如「（返回 unauthorized）」）也要能解析出来
+  const nested = parseFactLine('- 2026-12-13 事（来源：实测（返回 unauthorized）与 netstat（空））');
+  assert.equal(nested.hasSource, true);
+  assert.equal(nested.fact, '事');
+  assert.equal(nested.source, '实测（返回 unauthorized）与 netstat（空）');
   assert.equal(parseFactLine('- 不是一行事实'), null);
   assert.equal(parseFactLine('- 2026-02-30 假日期（来源：x）'), null);
 });
@@ -112,19 +118,26 @@ test('normalizeSection：去空格转小写，未知小节报错', () => {
 });
 
 test('validateFactArgs：类型、空值、换行、长度、来源、类别', () => {
-  const ok = validateFactArgs({ section: 'core', fact: ' 有读数 ', source: ' 命令 ' }, DEFAULT_SECTIONS);
+  const ok = validateFactArgs({ section: 'core', fact: ' 有读数 ', source: ' 命令 ', kind: 'measured' }, DEFAULT_SECTIONS);
   assert.deepEqual(ok, { section: 'core', fact: '有读数', source: '命令', kind: 'measured' });
+  // v1.2：kind 必填，不再默认 measured
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's' }, DEFAULT_SECTIONS), /kind 必填/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's', kind: null }, DEFAULT_SECTIONS), /kind 必填/);
+  // 来源必须有信息量，不能是「互联网」「AI 判断」这类
+  for (const vague of ['互联网', 'AI判断', '未知', 'unknown', '推测']) {
+    assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: vague, kind: 'measured' }, DEFAULT_SECTIONS), /可追溯/);
+  }
 
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\nb', source: 's' }, DEFAULT_SECTIONS), /换行/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\tb', source: 's' }, DEFAULT_SECTIONS), /换行/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\u0000b', source: 's' }, DEFAULT_SECTIONS), /换行/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'x'.repeat(2001), source: 's' }, DEFAULT_SECTIONS), /过长/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a（来源：b', source: 's' }, DEFAULT_SECTIONS), /来源/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's）t' }, DEFAULT_SECTIONS), /）|来源/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\nb', source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /换行/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\tb', source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /换行/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a\u0000b', source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /换行/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'x'.repeat(2001), source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /过长/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a（来源：b', source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /来源/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's）t', kind: 'measured' }, DEFAULT_SECTIONS), /）|来源/);
   assert.throws(() => validateFactArgs({ section: 'core', fact: 'a' }, DEFAULT_SECTIONS), /source/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: '   ' }, DEFAULT_SECTIONS), /不能为空/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: { a: 1 }, source: 's' }, DEFAULT_SECTIONS), /字符串/);
-  assert.throws(() => validateFactArgs({ section: 'core', fact: ['a'], source: 's' }, DEFAULT_SECTIONS), /字符串/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: '   ', kind: 'measured' }, DEFAULT_SECTIONS), /不能为空/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: { a: 1 }, source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /字符串/);
+  assert.throws(() => validateFactArgs({ section: 'core', fact: ['a'], source: 's', kind: 'measured' }, DEFAULT_SECTIONS), /字符串/);
   assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's', kind: 'guess' }, DEFAULT_SECTIONS), /kind/);
   assert.equal(validateFactArgs({ section: 'core', fact: 'a', source: 's', kind: 'documented' }, DEFAULT_SECTIONS).kind, 'documented');
   assert.deepEqual(KINDS, ['measured', 'user_reported', 'documented']);
@@ -156,14 +169,32 @@ test('withSectionLock：并发第二个调用会超时，释放后可再取', as
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('withSectionLock：残留锁（进程被杀）会被清理', async () => {
+test('withSectionLock：残留锁（进程被杀）会被回收', async () => {
   const dir = tmpDir();
   const lock = path.join(dir, '.core.lock');
-  fs.writeFileSync(lock, '{"pid":999999}', 'utf8');
+  fs.mkdirSync(lock);
+  // pid 999999 不存在 = 进程已死；锁目录 mtime 拨到 60 秒前
+  fs.writeFileSync(path.join(lock, 'owner.json'), '{"pid":999999,"token":"dead"}', 'utf8');
   const past = new Date(Date.now() - 60000);
   fs.utimesSync(lock, past, past);
   assert.equal(await withSectionLock(dir, 'core', async () => 'ok', { timeoutMs: 500, staleMs: 1000 }), 'ok');
   assert.equal(fs.existsSync(lock), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('withSectionLock：持有者还活着时，即使锁很旧也不抢', async () => {
+  const dir = tmpDir();
+  const lock = path.join(dir, '.core.lock');
+  fs.mkdirSync(lock);
+  // 用本进程 pid：活着但「很久没动」，必须老老实实超时，不能把别人的锁收走
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'alive' }), 'utf8');
+  const past = new Date(Date.now() - 600000);
+  fs.utimesSync(lock, past, past);
+  await assert.rejects(
+    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 200, staleMs: 50 }),
+    /等锁超时/,
+  );
+  assert.equal(readLockOwner(lock).token, 'alive', '别人的锁被动了');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

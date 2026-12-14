@@ -36,7 +36,7 @@ test('两个进程同时写同一小节：16 条全部落盘，无残留锁/临�
   const jobs = [];
   for (const [tag, srv] of [['a', a], ['b', b]]) {
     for (let i = 0; i < 8; i += 1) {
-      jobs.push(appendWithRetry(srv, { section: 'core', fact: '并发写入 ' + tag + i, source: 'test' }));
+      jobs.push(appendWithRetry(srv, { section: 'core', fact: '并发写入 ' + tag + i, source: 'test', kind: 'measured' }));
     }
   }
   const results = await Promise.all(jobs);
@@ -69,8 +69,8 @@ test('两个进程写不同小节：互不阻塞，各自完整', async (t) => {
 
   const started = Date.now();
   await Promise.all([
-    ...Array.from({ length: 6 }, (_, i) => appendWithRetry(a, { section: 'core', fact: 'a' + i, source: 'test-a' })),
-    ...Array.from({ length: 6 }, (_, i) => appendWithRetry(b, { section: 'tools', fact: 'b' + i, source: 'test-b' })),
+    ...Array.from({ length: 6 }, (_, i) => appendWithRetry(a, { section: 'core', fact: 'a' + i, source: 'test-a', kind: 'measured' })),
+    ...Array.from({ length: 6 }, (_, i) => appendWithRetry(b, { section: 'tools', fact: 'b' + i, source: 'test-b', kind: 'measured' })),
   ]);
   const elapsed = Date.now() - started;
 

@@ -23,7 +23,7 @@ test('握手：协议版本协商、服务标识、instructions 用换行分隔'
   const res = (await srv.request('initialize', { protocolVersion: '2025-06-18' })).result;
   assert.equal(res.protocolVersion, '2025-06-18');
   assert.equal(res.serverInfo.name, 'machine-facts');
-  assert.equal(res.serverInfo.version, '1.1.0');
+  assert.equal(res.serverInfo.version, '1.2.0');
   assert.ok(res.instructions.includes('\n'));
   assert.ok(res.instructions.includes('machine_search'));
 });
@@ -122,7 +122,7 @@ test('machine_append：重复追加返回 already_exists 且不写入', async (t
   const { ref, srv } = setup(t);
   const file = path.join(ref, 'core.md');
   fs.writeFileSync(file, '# core\n', 'utf8');
-  const args = { section: 'core', fact: '同一条', source: '同一来源' };
+  const args = { section: 'core', fact: '同一条', source: '同一来源', kind: 'measured' };
   const first = asJson(await srv.call('machine_append', args));
   assert.equal(first.appended, true);
   const sizeAfterFirst = fs.statSync(file).size;
@@ -158,7 +158,7 @@ test('CRLF 文件：追加后仍保持 CRLF，不混入裸 LF', async (t) => {
   const { ref, srv } = setup(t);
   const file = path.join(ref, 'core.md');
   fs.writeFileSync(file, '# core — 机型（复核：2026-01-01）\r\n\r\n| 项 | 值 |\r\n', 'utf8');
-  await srv.call('machine_append', { section: 'core', fact: 'CRLF 行', source: 'test' });
+  await srv.call('machine_append', { section: 'core', fact: 'CRLF 行', source: 'test', kind: 'measured' });
   const text = fs.readFileSync(file, 'utf8');
   assert.ok(text.includes('[measured] CRLF 行'));
   assert.equal(/(^|[^\r])\n/.test(text), false, '出现了裸 LF');

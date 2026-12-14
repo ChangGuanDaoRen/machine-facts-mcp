@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 冒烟测试：起一个服务子进程，走一遍握手 → 初始化 → 列节 → 读 → 搜 → 追加 → 去重 → 参数校验，
+// 冒烟测试：起一个服务子进程，走一遍握手 → 初始化 → 列节 → 读 → 搜 → 追加 → 去重 → 参数校验 → 协议边界，
 // 并确认任何响应里都不出现数据目录的绝对路径。用完删临时目录。
 //
 // 运行：node smoke.mjs
@@ -8,13 +8,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SERVER = path.join(HERE, 'server.mjs');
+const SERVER = new URL('./server.mjs', import.meta.url);
+const EXPECTED_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'machine-facts-smoke-'));
-const child = spawn(process.execPath, [SERVER], {
+const child = spawn(process.execPath, [SERVER.pathname.replace(/^\/([A-Za-z]:)/, '$1')], {
   env: { ...process.env, MACHINE_ROOT: root },
   stdio: ['pipe', 'pipe', 'pipe'],
 });
@@ -51,10 +50,7 @@ function request(method, params) {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
 }
-const callTool = async (name, args) => {
-  const msg = await request('tools/call', { name, arguments: args });
-  return msg.result;
-};
+const callTool = async (name, args) => (await request('tools/call', { name, arguments: args })).result;
 const asJson = (result) => JSON.parse(result.content[0].text);
 
 const checks = [];
@@ -63,16 +59,28 @@ const check = (name, ok, detail = '') => {
   console.log((ok ? 'ok   ' : 'FAIL ') + name + (detail ? ' — ' + detail : ''));
 };
 
+const nextRaw = async (from) => {
+  for (let i = 0; i < 100; i += 1) {
+    if (raw.length > from) return JSON.parse(raw[from]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('等不到响应');
+};
+const settle = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
+
 try {
   const init = (await request('initialize', { protocolVersion: '2025-11-25' })).result;
   check('握手返回协议版本', typeof init.protocolVersion === 'string', init.protocolVersion);
-  check('服务名与版本', init.serverInfo.name === 'machine-facts' && init.serverInfo.version === '1.1.0');
-  check('instructions 用换行分隔', init.instructions.includes('\n'));
+  check('服务名与版本', init.serverInfo.name === 'machine-facts' && init.serverInfo.version === EXPECTED_VERSION, init.serverInfo.version);
+  check('instructions 用换行分隔且提到 kind', init.instructions.includes('\n') && init.instructions.includes('kind'));
 
   const tools = (await request('tools/list', {})).result.tools;
   check('五个工具都在', tools.length === 5, tools.map((t) => t.name).join(', '));
   check('工具带注解', tools.every((t) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean'));
   check('工具带 outputSchema', tools.every((t) => t.outputSchema && t.outputSchema.type === 'object'));
+  const append = tools.find((t) => t.name === 'machine_append');
+  check('append 非幂等', append.annotations.idempotentHint === false);
+  check('append 的 kind 必填', append.inputSchema.required.includes('kind'));
 
   const empty = asJson(await callTool('machine_sections', {}));
   check('空目录时全部标记 missing', empty.missing.length === empty.sections.length);
@@ -84,6 +92,13 @@ try {
 
   const before = asJson(await callTool('machine_get', { section: 'core' }));
   check('新建小节未复核', before.verifiedStatus === 'missing' && before.unverified === true);
+  check('get 返回内容 hash', /^[0-9a-f]{16}$/.test(before.hash));
+
+  const noKind = await callTool('machine_append', { section: 'core', fact: '缺 kind', source: 'smoke.mjs' });
+  check('缺 kind 被拒绝', noKind.isError === true && noKind.content[0].text.includes('kind 必填'));
+
+  const vague = await callTool('machine_append', { section: 'core', fact: '模糊来源', source: '互联网', kind: 'measured' });
+  check('模糊来源被拒绝', vague.isError === true);
 
   const appended = asJson(await callTool('machine_append', { section: 'core', fact: '冒烟测试写入的一行', source: 'smoke.mjs', kind: 'measured' }));
   check('追加成功', appended.appended === true && appended.already_exists === false);
@@ -99,22 +114,15 @@ try {
   const found = asJson(await callTool('machine_search', { query: '冒烟测试' }));
   check('搜索命中一行', found.hits === 1 && found.returned === 1 && found.truncated === false);
 
-  const newline = await callTool('machine_append', { section: 'core', fact: '第一行\n第二行', source: 'x' });
+  const newline = await callTool('machine_append', { section: 'core', fact: '第一行\n第二行', source: 'x', kind: 'measured' });
   check('换行被拒绝', newline.isError === true && newline.content[0].text.includes('换行'));
 
-  const noSource = await callTool('machine_append', { section: 'core', fact: '没有来源' });
+  const noSource = await callTool('machine_append', { section: 'core', fact: '没有来源', kind: 'measured' });
   check('缺 source 被拒绝', noSource.isError === true);
 
   const badSection = await callTool('machine_get', { section: 'nope' });
   check('未知小节报错', badSection.isError === true && badSection.content[0].text.includes('未知小节'));
 
-  const nextRaw = async (before) => {
-    for (let i = 0; i < 100; i += 1) {
-      if (raw.length > before) return JSON.parse(raw[before]);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    throw new Error('等不到响应');
-  };
   let sawAt = raw.length;
   child.stdin.write('{not json}\n');
   check('坏 JSON 返回 -32700', (await nextRaw(sawAt)).error?.code === -32700);
@@ -123,8 +131,21 @@ try {
   child.stdin.write('null\n');
   check('null 消息返回 -32600', (await nextRaw(sawAt)).error?.code === -32600);
 
-  const leaked = raw.filter((line) => line.includes(root));
-  check('响应里不出现数据目录', leaked.length === 0, leaked.length ? leaked[0].slice(0, 80) : '');
+  sawAt = raw.length;
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  await settle();
+  check('通知不回包', raw.length === sawAt);
+
+  sawAt = raw.length;
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'unknown/notification' }) + '\n');
+  await settle();
+  check('未知通知不回包', raw.length === sawAt);
+
+  const allJson = raw.every((line) => { try { return JSON.parse(line).jsonrpc === '2.0'; } catch { return false; } });
+  check('stdout 只有 JSON-RPC', allJson);
+
+  const leaked = raw.filter((line) => line.includes(root) || /[A-Za-z]:[\\/]/.test(line));
+  check('响应里不出现本机路径', leaked.length === 0, leaked.length ? leaked[0].slice(0, 80) : '');
 } catch (error) {
   check('未抛异常', false, error.message);
 } finally {
