@@ -20,17 +20,24 @@
 | `machine_sections` | 列各小节状态：标题、字节数、行数、复核日期、距今天数、是否过期/未复核/缺失/不可读 | 是 | 是 |
 | `machine_get` | 读一整节（含正文与内容 hash；单节超上限直接报错，不截断） | 是 | 是 |
 | `machine_search` | 全文搜关键词，返回小节、行号、命中行与上下文 | 是 | 是 |
-| `machine_append` | 往某节末尾追加一条带日期、类别、来源的事实 | 否 | **否** |
+| `machine_append` | 往某节末尾追加一条带日期、类别、来源的事实（可用 `expected_hash` 防覆盖别人刚改的内容） | 否 | **否** |
 | `machine_init` | 创建缺失的小节文件（不覆盖、可重复调用） | 否 | 是 |
 
 - 只有追加，没有删除、清空、整节覆盖的工具。
 - `machine_append` **不是幂等的**：同一天、同事实、同来源、同类别会返回 `already_exists: true` 不写入；换一天重试会再写一条。注解里 `idempotentHint` 因此是 `false`，客户端重试时要自己判断。
 - `machine_init` 是幂等的：已存在的文件一律跳过。
 - 追加只写一行，且**不会刷新整节的复核日期**。
+- 只有 `machine_append` 会改文件；`machine_init` 只创建缺失文件，已有文件一律跳过。
 
 ## 安装与运行
 
-需要 Node.js 18 或更高版本（Windows + Node 26 实测）。
+需要 Node.js 18 或更高版本。实测范围：
+
+- **Windows 10（19044）+ Node.js 26.13.1**：`npm test` / `npm run smoke` / `npm run doctor` 全量跑过；
+- Node.js 18 只是声明的最低版本（代码只用了 `node:fs`/`node:path`/`node:crypto`/`node:readline`/`node:test` 里的稳定 API），
+  **没有在 18 上实跑过**；
+- Linux / macOS **未实测**：`O_NOFOLLOW`、`fs.rmSync` 目录语义、`process.kill(pid, 0)` 行为都写成跨平台，
+  但没在真机上验证过，符号链接测试在无权限账户上会标 `skip`。
 
 ```bash
 node server.mjs        # 从 stdin 读 JSON-RPC，向 stdout 写响应；日志走 stderr
@@ -162,8 +169,7 @@ MACHINE_ROOT=/你的/数据目录 node doctor.mjs
 | `MACHINE_ROOT` | 本文件所在目录 | 数据根目录，小节文件在其下的 `references/` |
 | `MACHINE_SECTIONS` | `core,tools,network,pitfalls,accounts,mcp,projects` | 小节列表；只允许小写字母开头，可含数字、`-`、`_`；非法值启动即报错 |
 | `MACHINE_STALE_DAYS` | `30` | 复核日期超过多少天算过期，1–3650 |
-| `MACHINE_LOCK_TIMEOUT_MS` | `5000` | 等锁超时，50–600000 |
-| `MACHINE_LOCK_STALE_MS` | `30000` | 锁多久没动静算持有者已死，50–600000 |
+| `MACHINE_LOCK_TIMEOUT_MS` | `5000` | 等锁超时（50–600000 ms），超时报 `lock_timeout`，不会绕过锁写入 |
 
 同一台机器上给不同客户端配不同 `MACHINE_ROOT` 时，每个目录各自一套锁，互不影响。
 
@@ -171,14 +177,39 @@ MACHINE_ROOT=/你的/数据目录 node doctor.mjs
 
 同一小节的写入串行，不同小节并行。
 
-- 锁是 `references/.<小节>.lock` **目录**，里面 `owner.json` 由持有者独占创建并**全程开着一个句柄**。
-- Windows 上只要这个句柄在，系统就拒绝把该目录 rename 走（`EPERM`），所以「rename 抢占成功」等价于「持有者已经不在了」。这是回收残留锁的唯一安全依据。
-- 抢占做法：把整个旧锁目录 `rename` 到唯一名字 → 删掉 → 重新建锁。持有者就算还没死透，之后写入的临时文件也落在被隔离的旧目录里，不会污染新锁。
-- 持有者还活着时，**即使锁很久没动也不抢**，老老实实等到超时并报 `lock_timeout`。
+- 锁是 `references/.<小节>.lock` **目录**：`mkdir` 是原子的独占创建，目录存在就代表有人持有，**绝不覆盖**。
+- 持有者独占创建目录里的 `owner.json`（`wx`），写入 `{ pid, token, at }`，并全程开着这个句柄；
+  释放前先核对 `owner.json` 里的 `token`——对不上就不删，避免误删已经被替换的锁。
 - 写入流程：临时文件 `payload.tmp` 写在**锁目录里** → `fsync` → `rename` 覆盖小节文件。rename 覆盖是原子的，不存在半截文件。
-- 进程中途被杀：锁目录和里面的临时文件会留下，doctor 能看到；下一次写入自动回收。
+- 等锁超过 `MACHINE_LOCK_TIMEOUT_MS` 返回 `lock_timeout`，**绝不越过锁写入**。
 
-压力测试在 `tests/lock.test.mjs`：8 个独立 Node 进程抢同一把锁、4 个进程写入区间不重叠、持有者被 `SIGKILL` 后恢复、多进程同时判定过期锁只有一个抢到。
+### 没有自动回收，残留锁要人工删
+
+锁目录存在时，服务**不会**删除它，也不会移动它——不管它多旧、owner 进程是否还在。
+
+理由很直接：任何「判断是残留 → 删掉」都有检查与动作之间的窗口，判断错一次就会删掉另一个进程正在用的锁，
+那一次写入就丢了。所以本项目选择**宁可让你手动清一次**：
+
+1. 进程被强杀或断电后，`references/.<小节>.lock` 会留着，之后的写入一直 `lock_timeout`；
+2. 跑 `node doctor.mjs`，它会报 `[WARN] <小节>：持有者 pid N 已不存在，残留锁不会自动回收…`；
+3. **确认没有服务进程在写这个目录**（关掉所有 MCP 客户端，或至少确认没有 `machine_append` 在跑）；
+4. 手工删掉 `references/.<小节>.lock` 整个目录；
+5. 再重试追加。
+
+`owner.json` 缺失或损坏（比如创建到一半被杀）同样只报不修：doctor 报 `orphan`，同样人工确认后删目录。
+
+压力测试在 `tests/lock.test.mjs`：8 个独立 Node 进程抢同一把锁、4 个进程的写入区间不重叠、
+持有者被 `SIGKILL` 后残留锁不被抢占且只能人工恢复、多进程同时撞上残留锁时全部超时且谁都不删锁。
+
+### 手工编辑与 MCP 写入
+
+锁只管 MCP 进程之间；用户用编辑器直接改文件不受锁约束。所以：
+
+- **本服务正在写同一小节时，不要同时手工编辑该文件**；
+- 想避免覆盖别人刚写的内容，用乐观锁：先 `machine_get` 拿 `hash`，再把它作为 `expected_hash` 传给
+  `machine_append`，服务持锁后重新读文件核对，不一致就返回 `content_conflict` 并且不写入；
+- `hash` 是 sha256 的前 16 位，`expected_hash` 接受 16–64 位十六进制（前缀匹配即可）；
+- 这只在**校验那一刻**发现已经发生的改动，不能阻止之后发生的编辑，也不是编辑器级互斥锁。
 
 ## 资源限制
 
@@ -188,10 +219,14 @@ MACHINE_ROOT=/你的/数据目录 node doctor.mjs
 | `machine_get` 返回正文 | 同上 | 不截断，报错让人先拆文件 |
 | `machine_search` 返回条数 | 40 条 | `truncated: true`，`hits` 仍是总数 |
 | `machine_search` 返回字符数 | 约 20000 | `truncated: true` |
+| `machine_search` 的 `query` 长度 | 500 字符 | 参数错误 |
 | `fact` / `source` 长度 | 2000 / 500 字符 | 参数错误 |
+| 单条 stdio JSON-RPC 消息 | 256 KiB | 回 `-32600`「消息过大」，不进 `JSON.parse`，服务不退出 |
 | doctor 提醒「异常大」 | 512 KiB | WARN（不影响读写） |
 
-doctor 先 `stat` 再决定要不要读正文，超过 2 MiB 的文件它只报大小不读内容。
+读取侧是**打开之后按 fd 判大小**：`open` → `fstat` 看 `size` → 最多读 `maxBytes + 1` 字节 →
+再 `fstat` 复检。所以一个 5 GB 的文件也只会申请 2 MiB + 1 字节，不会先把整个文件读进内存。
+doctor 走的是同一套读取函数，不存在「stat 之后文件突然变大就读爆」的窗口。
 
 ## 符号链接与访问边界
 
@@ -199,6 +234,9 @@ doctor 先 `stat` 再决定要不要读正文，超过 2 MiB 的文件它只报�
 - 再做 `realpath` 兜一层：真实路径必须落在 `references/` 的真实路径之内，否则拒绝。
 - 拒绝而不是「假装隔离」：服务只认普通文件，符号链接换了人也能看出来。
 - 小节名只能是 `[a-z][a-z0-9_-]*`，不能带路径分隔符，所以没法用小节名绕出去。
+- 打开时还会带 `O_NOFOLLOW`：Linux/macOS 上符号链接会在 `open` 阶段直接失败（`ELOOP`）；
+  **Windows 不支持这一位**（Node 接受但内核不拦），那边只靠上面的 `lstat` + `realpath`，
+  代码里的 `OPEN_NOFOLLOW_SUPPORTED` 会如实反映当前平台到底是哪一层在起作用。
 - 注意：Windows 创建 junction 不需要管理员权限，创建文件符号链接需要——测试里遇到没权限时会标 `skip` 而不是假装通过。
 
 ## 读取竞态
@@ -219,7 +257,21 @@ doctor 先 `stat` 再决定要不要读正文，超过 2 MiB 的文件它只报�
 node doctor.mjs            # 或 npm run doctor；看 MACHINE_ROOT 指向哪
 ```
 
-检查项：缺节、空文件、标题错、标题与文件名不一致、复核日期非法、复核日期在未来、未复核、过期、异常大文件、重复事实、未知 `kind`、格式异常的事实行、符号链接越界、残留锁（含损坏的锁）、残留临时文件。
+检查项：缺节、空文件、标题错、标题与文件名不一致、复核日期非法、复核日期在未来、未复核、过期、
+文件超过读取上限、重复事实、未知 `kind`、格式异常的事实行、符号链接与 junction、残留临时文件，
+以及锁的四种状态：
+
+| 锁状态 | 判定 | 等级 | 处置 |
+|---|---|---|---|
+| `active` | `owner.json` 可读，PID 还活着 | INFO | 正常持有中，等它写完 |
+| `stale` | `owner.json` 可读，PID 已不存在 | WARN | 确认没有进程在写后，手工删锁目录 |
+| `orphan` | `owner.json` 缺失/损坏/字段不全 | WARN | 同上 |
+| `broken` | 锁路径不是目录，或无法访问 | ERROR | 同上，并检查是不是别的文件占了名字 |
+
+另外会以 `INFO` 提示数据目录里的其它隐藏残留：`.mf-tmp-*`（写入中断的临时文件）、
+旧版锁隔离目录 `.xxx.lock.claim-*`、以及不认识的隐藏文件。
+
+doctor 只报告、不修复：不删锁、不去重、不改文件。
 
 - 每条带等级：`ERROR` / `WARN` / `INFO`。
 - 普通 Markdown 表格、标题、段落不会被当成损坏（以 `|` 开头的行、不以 `- YYYY-MM-DD` 开头的列表都不算事实行）。
@@ -228,8 +280,8 @@ node doctor.mjs            # 或 npm run doctor；看 MACHINE_ROOT 指向哪
 | 退出码 | 含义 |
 |---|---|
 | `0` | OK：没有 ERROR，也没有 WARN |
-| `1` | WARN：缺节、过期、未复核、重复、异常大文件、残留锁/临时文件 |
-| `2` | ERROR：标题错、日期非法或在未来、符号链接越界、未知 kind、事实行格式异常、锁损坏 |
+| `1` | WARN：缺节、过期、未复核、重复、异常大文件、`stale`/`orphan` 锁、残留临时文件 |
+| `2` | ERROR：标题错、日期非法或在未来、符号链接越界、未知 kind、事实行格式异常、`broken` 锁、文件超上限 |
 | `3` | 配置错误（环境变量非法） |
 
 ## 常见错误
@@ -238,7 +290,8 @@ node doctor.mjs            # 或 npm run doctor；看 MACHINE_ROOT 指向哪
 |---|---|---|
 | `kind 必填` | 没给 `kind` | 补上 `measured` / `user_reported` / `documented` |
 | `source 要写可追溯的来源` | 写了「互联网」「AI 判断」这类 | 换成命令、读数、用户原话或文档名 |
-| `正在被其它进程写入，等锁超时` | 别人在写同一小节 | 稍后重试；一直超时跑 doctor 看残留锁 |
+| `正在被其它进程写入，等锁超时` | 别人在写同一小节，或残留了锁目录 | 稍后重试；一直超时跑 doctor，按 `stale`/`orphan` 提示确认后手工删锁 |
+| `content_conflict` / `已被改动（hash 不一致）` | 传了 `expected_hash`，但文件在这之后被改过 | 重新 `machine_get` 拿新 hash 再追加 |
 | `小节不可用：X（文件不存在…）` | 该节还没建 | `machine_init` |
 | `超过上限` | 单节文件 > 2 MiB | 人工拆成多节 |
 | `符号链接或 junction` | 小节文件是链接 | 换成普通文件 |
@@ -259,7 +312,8 @@ git init && git add references && git commit # 或单独一个数据仓库
 `references/README.md`，其它小节文件不入库——那是使用者的机器信息。
 
 恢复：把文件拷回 `references/` 即可，服务下次读取就是新内容（没有索引、没有缓存）。
-残留的 `.xxx.lock` 目录和 `.mf-tmp-*` 文件可以直接删（确认没有进程在写），doctor 会指出来。
+崩溃后留下的 `.<小节>.lock` 目录和 `.mf-tmp-*` 文件**不会被自动回收**：先跑 doctor 看它是 `stale` 还是 `orphan`，
+确认没有 MCP 客户端在写这个数据目录后手工删掉。
 
 不要把密码、API Key、Token 写进任何小节；工具不校验内容，只能靠人守住。
 
@@ -278,8 +332,14 @@ git init && git add references && git commit # 或单独一个数据仓库
 - `machine_append` 是「读全文、追加、整份写回」，锁保证不丢记录，但大文件会慢一些（上限 2 MiB）。
 - 只支持 stdio 传输；要 HTTP 自己套一层。
 - 只校验「能不能写」，不判断内容真假：写进来的东西对不对，靠 `kind` 和事后复核。
-- 锁的回收依赖「持有者开着 owner.json 句柄」这一 Windows 语义；在别的平台上这是同一套代码，但没做过实测。
+- 锁**不会自动回收**：进程被强杀或断电后会留下锁目录，必须人工确认后删除。这是有意的取舍（宁可拒绝写入，不删别人的锁）。
+- 锁语义只依赖「`mkdir` 原子独占」和「核对 `owner.json` 的 token」，没有用到平台特有行为；
+  但只在 Windows 上实跑过，Linux / macOS 未验证。
 - 锁目录在 `references/` 里，所以**数据目录必须可写**；只读挂载时只能读，写会报 `lock_failed`。
+- `expected_hash` 只能发现「校验那一刻已经发生」的改动，不阻止之后发生的编辑，也不是编辑器锁。
+- stdio 是逐行读的：超长消息会被 `readline` 先缓冲整行再被我们拒绝（不会进 `JSON.parse`），
+  所以上限保护的是解析与服务生命周期，不是进程内存；需要硬性内存上限就在客户端侧截断。
+- 不防御本机上有文件系统写权限的恶意进程：它能直接改数据文件、删锁目录，服务只保证自己不误删、不误覆盖。
 
 ## 目录
 
