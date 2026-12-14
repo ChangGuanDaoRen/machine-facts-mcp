@@ -26,7 +26,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 export const SERVER_NAME = 'machine-facts';
-export const SERVER_VERSION = '1.3.1';
+export const SERVER_VERSION = '1.3.2';
 export const DEFAULT_SECTIONS = ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects'];
 export const DEFAULT_STALE_DAYS = 30;
 export const KINDS = ['measured', 'user_reported', 'documented'];
@@ -375,13 +375,19 @@ export function readSectionText(ref, section, options = {}) {
       throw new ToolError('too_large', '小节 ' + section + ' 读取时已超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
     }
 
-    // 读完再复检：文件在读取期间长大了（或多/少读到字节），就不返回任何正文
-    let after = null;
-    try { after = fs.fstatSync(fd); } catch { after = null; }
-    if (after && after.size > maxBytes) {
+    // 读完再复检：文件在读取期间长大了（或多/少读到字节），就不返回任何正文。
+    // 复检本身失败时没有任何可信结论，必须报错：拿 before 顶替 after 会把
+    // 「没能验证的读取」当正常结果返回（hash/正文都可能对不上文件）。
+    let after;
+    try {
+      after = fs.fstatSync(fd);
+    } catch (error) {
+      throw new ToolError('io_error', '读取小节 ' + section + ' 后复核文件状态失败（' + error.code + '），本次不返回正文');
+    }
+    if (after.size > maxBytes) {
       throw new ToolError('too_large', '小节 ' + section + ' 在读取过程中超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
     }
-    if (after && after.size !== total) {
+    if (after.size !== total) {
       throw new ToolError('content_changed', '小节 ' + section + ' 在读取过程中被改写（读到 ' + total + ' 字节，文件现在是 ' + after.size + ' 字节），本次不返回正文；请重试');
     }
 
@@ -389,7 +395,7 @@ export function readSectionText(ref, section, options = {}) {
     return {
       exists: true,
       resolved,
-      stat: after ?? before,
+      stat: after,
       text: data.toString('utf8'),
       hash: crypto.createHash('sha256').update(data).digest('hex'),
       bytesRead: total,
