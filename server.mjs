@@ -5,7 +5,7 @@
 //   · 只暴露工具：数据放在哪、服务怎么跑，都是服务内部的事，不回给调用方；
 //   · Markdown 是唯一存储，人类可以直接改；agent 只经工具读写；
 //   · 只追加、不覆盖、不删除：追加不会刷新整节的复核日期；
-//   · 多进程安全：按小节加锁 + 同目录临时文件 + 原子替换；
+//   · 多进程安全：按小节加锁（独占创建锁目录）+ 锁内临时文件 + 原子替换；锁不做自动回收；
 //   · 协议：MCP / JSON-RPC 2.0 over stdio，stdin 一行一条，stdout 一行一条。
 //
 // 环境变量
@@ -13,7 +13,6 @@
 //   MACHINE_SECTIONS    小节列表，逗号分隔；默认 core,tools,network,pitfalls,accounts,mcp,projects
 //   MACHINE_STALE_DAYS  复核日期超过多少天算过期，默认 30
 //   MACHINE_LOCK_TIMEOUT_MS  等锁的超时，默认 5000
-//   MACHINE_LOCK_STALE_MS    锁多久没动静算持有者已死，默认 30000
 //
 // 运行：node server.mjs（零依赖，Node >= 18）
 
@@ -27,7 +26,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 export const SERVER_NAME = 'machine-facts';
-export const SERVER_VERSION = '1.2.0';
+export const SERVER_VERSION = '1.3.0';
 export const DEFAULT_SECTIONS = ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects'];
 export const DEFAULT_STALE_DAYS = 30;
 export const KINDS = ['measured', 'user_reported', 'documented'];
@@ -40,12 +39,15 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
-const DEFAULT_LOCK_STALE_MS = 30000;
 const MAX_FACT_CHARS = 2000;
 const MAX_SOURCE_CHARS = 500;
 const MAX_SEARCH_RESULTS = 40;
 const MAX_SEARCH_CONTEXT = 5;
 const MAX_SEARCH_OUTPUT_CHARS = 20000;
+/** 单条 query 的最大字符数。 */
+export const MAX_QUERY_CHARS = 500;
+/** 单条 stdio JSON-RPC 消息的最大字节数。 */
+export const MAX_MESSAGE_BYTES = 256 * 1024;
 
 /** 单节文件大小上限（字节）：get / append / search / doctor 共用。 */
 export const MAX_SECTION_BYTES = 2 * 1024 * 1024;
@@ -55,7 +57,6 @@ export const MAX_REASONABLE_BYTES = 512 * 1024;
 export const ORPHAN_TMP_MS = 60000;
 
 const TEMP_PREFIX = '.mf-tmp-';
-const CLAIM_SUFFIX = '.claim-';
 
 export class ConfigError extends Error {}
 
@@ -105,7 +106,6 @@ export function resolveConfig(env = process.env) {
     sections: sectionsRaw === '' ? DEFAULT_SECTIONS.slice() : parseSectionList(sectionsRaw),
     staleDays: parseStaleDays(env.MACHINE_STALE_DAYS),
     lockTimeoutMs: parseMs(env.MACHINE_LOCK_TIMEOUT_MS, DEFAULT_LOCK_TIMEOUT_MS, 'MACHINE_LOCK_TIMEOUT_MS'),
-    lockStaleMs: parseMs(env.MACHINE_LOCK_STALE_MS, DEFAULT_LOCK_STALE_MS, 'MACHINE_LOCK_STALE_MS'),
   };
 }
 
@@ -236,6 +236,17 @@ const VAGUE_SOURCES = new Set([
   'ai', 'ai判断', 'ai 判断', '模型判断', '推测', '猜测', 'guess', '猜的',
 ]);
 
+const HASH_RE = /^[0-9a-f]{16,64}$/;
+
+/** expected_hash：调用方之前从 machine_get 拿到的 hash（16 位前缀即可）。 */
+export function normalizeExpectedHash(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new Error('expected_hash 必须是字符串');
+  const s = value.trim().toLowerCase();
+  if (!HASH_RE.test(s)) throw new Error('expected_hash 必须是 16–64 位十六进制（用 machine_get 返回的 hash 即可）');
+  return s;
+}
+
 export function validateFactArgs(args, sections) {
   const section = normalizeSection(args.section, sections);
   const fact = checkText(args.fact, 'fact', MAX_FACT_CHARS, ['（来源：']);
@@ -249,7 +260,7 @@ export function validateFactArgs(args, sections) {
   if (typeof args.kind !== 'string' || !KINDS.includes(args.kind)) {
     throw new Error('kind 只能是 ' + KINDS.join(' / ') + '，收到：' + String(args.kind));
   }
-  return { section, fact, source, kind: args.kind };
+  return { section, fact, source, kind: args.kind, expectedHash: normalizeExpectedHash(args.expected_hash) };
 }
 
 /* -------------------------------------------------------------- 文件边界 */
@@ -301,44 +312,101 @@ export function resolveSectionPath(ref, section) {
 }
 
 /**
- * 读取小节正文：先 stat 限大小，再读，读后再按真实字节数兜一次。
- * 读取期间文件被删 / 被替换 / 被改，都转成可读的错误，不抛原始异常。
+ * 打开小节文件用的 flag。O_NOFOLLOW 在类 Unix 上会让「打开时才发现是符号链接」直接 ELOOP；
+ * Windows 不支持这一位（Node 会接受但内核不拦），那边的边界完全靠 lstat + realpath，
+ * 所以下面用 OPEN_NOFOLLOW_SUPPORTED 明确标出「哪一层在起作用」。
+ */
+const NOFOLLOW_FLAG = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+export const OPEN_NOFOLLOW_SUPPORTED = NOFOLLOW_FLAG !== 0 && process.platform !== 'win32';
+const OPEN_FLAGS = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
+
+/**
+ * 读取小节正文，内存里最多只有 maxBytes + 1 字节。
+ *
+ * 步骤：lstat（拒符号链接/非普通文件）→ realpath 边界 → O_NOFOLLOW 打开 →
+ * fstat 判大小 → 只读 maxBytes + 1 → fstat 复检 → 关闭。
+ * 文件被删/被换/权限变化都转成可读的 ToolError 或 exists:false，不抛原始异常。
  */
 export function readSectionText(ref, section, options = {}) {
   const maxBytes = options.maxBytes ?? MAX_SECTION_BYTES;
   const resolved = resolveSectionPath(ref, section);
-  if (!resolved.exists) {
-    return { exists: false, resolved };
-  }
-  if (resolved.size > maxBytes) {
-    throw new ToolError('too_large', '小节 ' + section + ' 有 ' + resolved.size + ' 字节，超过上限 ' + maxBytes + '，拒绝读取；请人工拆分该文件');
-  }
-  let buf;
+  if (!resolved.exists) return { exists: false, resolved };
+
+  let fd = null;
   try {
-    buf = fs.readFileSync(resolved.file);
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      return { exists: false, resolved, vanished: true };
+    try {
+      fd = fs.openSync(resolved.realFile, OPEN_FLAGS);
+    } catch (error) {
+      if (error.code === 'ENOENT') return { exists: false, resolved, vanished: true };
+      if (error.code === 'ELOOP' || error.code === 'EMLINK') {
+        throw new ToolError('symlink_rejected', '小节 ' + section + ' 在打开时变成了符号链接，拒绝读取');
+      }
+      throw new ToolError('io_error', '打开小节 ' + section + ' 失败（' + error.code + '）');
     }
-    throw new ToolError('io_error', '读取小节 ' + section + ' 失败（' + error.code + '）');
+
+    let before;
+    try {
+      before = fs.fstatSync(fd);
+    } catch (error) {
+      throw new ToolError('io_error', '读取小节 ' + section + ' 的状态失败（' + error.code + '）');
+    }
+    if (!before.isFile()) throw new ToolError('not_a_file', '小节 ' + section + ' 不是普通文件，拒绝读取');
+    if (before.size > maxBytes) {
+      throw new ToolError('too_large', '小节 ' + section + ' 有 ' + before.size + ' 字节，超过上限 ' + maxBytes + '，拒绝读取；请人工拆分该文件');
+    }
+
+    // 只申请 maxBytes + 1 字节：多读的那 1 字节用来判断「打开后文件又变大了」
+    const chunk = Buffer.allocUnsafe(Math.min(before.size, maxBytes) + 1);
+    let total = 0;
+    while (total < chunk.length) {
+      let n;
+      try {
+        n = fs.readSync(fd, chunk, total, chunk.length - total, total);
+      } catch (error) {
+        throw new ToolError('io_error', '读取小节 ' + section + ' 失败（' + error.code + '）');
+      }
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > maxBytes) {
+      throw new ToolError('too_large', '小节 ' + section + ' 读取时已超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
+    }
+
+    let after = null;
+    try { after = fs.fstatSync(fd); } catch { after = null; }
+    if (after && after.size > maxBytes) {
+      throw new ToolError('too_large', '小节 ' + section + ' 在读取过程中超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
+    }
+
+    const data = chunk.subarray(0, total);
+    return {
+      exists: true,
+      resolved,
+      stat: after ?? before,
+      text: data.toString('utf8'),
+      hash: crypto.createHash('sha256').update(data).digest('hex'),
+      bytesRead: total,
+    };
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   }
-  if (buf.length > maxBytes) {
-    throw new ToolError('too_large', '小节 ' + section + ' 读取到 ' + buf.length + ' 字节，超过上限 ' + maxBytes + '，拒绝返回；请人工拆分该文件');
-  }
-  let stat;
-  try { stat = fs.statSync(resolved.file); } catch { stat = null; }
-  const text = buf.toString('utf8');
-  return {
-    exists: true,
-    resolved,
-    stat,
-    text,
-    hash: crypto.createHash('sha256').update(buf).digest('hex'),
-  };
 }
 
 /* ---------------------------------------------------------------- 锁 */
 
+/**
+ * 锁机制（V1.3 起不再自动回收残留锁）
+ *
+ *   · 锁 = references/.<小节>.lock 目录。`mkdir` 是原子的独占创建：目录存在就说明有人持有；
+ *   · 持有者独占创建目录里的 owner.json（flags 'wx'），写 { pid, token, at }，并全程开着句柄；
+ *   · 只有持有者能释放：释放前核对 owner.json 里的 token，对不上就不删（防误删别人的锁）；
+ *   · 锁目录存在时，无论多旧、owner 进程是否还在，服务都不删除也不移动它；
+ *   · 等锁超过 MACHINE_LOCK_TIMEOUT_MS 就报 lock_timeout，绝不越过锁直接写入。
+ *
+ * 为什么不做自动回收：任何「判断残留 → 删除」都有检查与动作之间的窗口，
+ * 一旦判断错就会删掉另一个进程正在用的锁，直接造成写入丢失。
+ * 所以残留锁交给 doctor 报告 + 人工确认后手工删除。
+ */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const jitter = (base, spread) => base + Math.floor(Math.random() * spread);
 
@@ -346,11 +414,10 @@ export function lockPathOf(ref, section) {
   return path.join(ref, '.' + section + '.lock');
 }
 
-/** 锁目录的占用者描述；拿不到就返回 null（损坏的锁）。 */
+/** 锁目录的占用者描述；拿不到就返回 null（缺失或损坏）。 */
 export function readLockOwner(lockPath) {
   try {
-    const text = fs.readFileSync(path.join(lockPath, 'owner.json'), 'utf8');
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(fs.readFileSync(path.join(lockPath, 'owner.json'), 'utf8'));
     if (!parsed || typeof parsed.pid !== 'number') return null;
     return parsed;
   } catch {
@@ -370,84 +437,114 @@ export function isProcessAlive(pid) {
 }
 
 /**
- * 尝试抢占残留锁。
- *
- * 安全依据（Windows + Node 实测，见 tests/lock.test.mjs）：
- *   1. 持有者全程开着锁目录里 owner.json 的句柄；只要句柄在，Windows 就拒绝把这个目录
- *      rename 走（EPERM），所以「rename 成功」等价于「持有者已经不在」；
- *   2. 抢占时先把整个目录 rename 到一个唯一名字（而不是删了再建同名目录），
- *      这样即使在别的平台上 rename 竞态成功，持有者之后写入的临时文件也落在这个孤儿目录里，
- *      再由独占创建出来的新锁目录保证同一小节只有一个有效持有者。
- *
- * 返回 true = 抢到了（调用方立刻重试建锁），false = 不是残留（调用方继续等）。
+ * 只读地描述一把锁的状态，供 doctor 与错误提示使用（不修改任何东西）：
+ *   absent  —— 没有锁
+ *   active  —— owner.json 可读且 PID 还活着
+ *   stale   —— owner.json 可读但 PID 已不存在
+ *   orphan  —— 目录在，但 owner.json 缺失/不可读/字段不全/JSON 坏
+ *   broken  —— 锁路径不是目录（或无法访问）
  */
-export function tryReclaimLock(lockPath, options = {}) {
-  const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
-  let stat;
-  try { stat = fs.lstatSync(lockPath); } catch { return false; }
-  if (!stat.isDirectory()) return false; // 损坏的锁（不是目录）：doctor 报，这里不动
-  const age = Date.now() - stat.mtimeMs;
-  if (age < staleMs) return false;
-  const owner = readLockOwner(lockPath);
-  if (owner && isProcessAlive(owner.pid)) return false; // 持有者活着，只是慢
-  const claim = lockPath + CLAIM_SUFFIX + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+export function inspectLock(lockPath) {
+  let st;
   try {
-    fs.renameSync(lockPath, claim);
+    st = fs.lstatSync(lockPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { state: 'absent' };
+    return { state: 'broken', reason: error.code };
+  }
+  const ageSeconds = Math.max(0, Math.round((Date.now() - st.mtimeMs) / 1000));
+  if (!st.isDirectory()) return { state: 'broken', reason: 'not_a_directory', ageSeconds };
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(lockPath, 'owner.json'), 'utf8');
+  } catch (error) {
+    return { state: 'orphan', reason: error.code === 'ENOENT' ? 'no_owner_json' : error.code, ageSeconds };
+  }
+  let owner;
+  try {
+    owner = JSON.parse(raw);
   } catch {
+    return { state: 'orphan', reason: 'owner_json_invalid', ageSeconds };
+  }
+  if (!owner || !Number.isInteger(owner.pid) || typeof owner.token !== 'string' || owner.token === '') {
+    return { state: 'orphan', reason: 'owner_json_incomplete', ageSeconds };
+  }
+  return { state: isProcessAlive(owner.pid) ? 'active' : 'stale', owner, ageSeconds };
+}
+
+/**
+ * 释放自己的锁：先核对 token，只有确认这把锁仍是自己创建的才删除。
+ * 返回 true = 已删除；false = 锁已不是自己的（或读不到 owner.json），保留不动。
+ */
+export function releaseOwnLock(lockPath, token) {
+  let owner;
+  try {
+    owner = JSON.parse(fs.readFileSync(path.join(lockPath, 'owner.json'), 'utf8'));
+  } catch (error) {
+    log('释放锁前读不到 owner.json（' + (error && error.code) + '），保留锁目录以便人工确认：' + path.basename(lockPath));
+    return false;
+  }
+  if (!owner || owner.token !== token) {
+    log('锁已被替换（token 不一致），放弃释放：' + path.basename(lockPath));
     return false;
   }
   try {
-    fs.rmSync(claim, { recursive: true, force: true });
+    fs.rmSync(lockPath, { recursive: true, force: true });
+    return true;
   } catch (error) {
-    log('残留锁目录清理失败（已隔离，不影响写入）：' + claim + ' ' + (error && error.code));
+    log('释放锁失败：' + (error && error.code));
+    return false;
   }
-  log('回收残留锁：' + path.basename(lockPath) + (owner ? '（pid ' + owner.pid + ' 已退出）' : '（锁已损坏）'));
-  return true;
 }
 
 /**
  * 按小节加锁：同一小节串行，不同小节互不影响。
- * 锁 = references/.<小节>.lock 目录，里面 owner.json 由持有者独占创建并全程开着句柄。
- * 超时抛 ToolError('lock_timeout')，不静默继续写。
+ * 只等不抢：锁目录存在就一直等到超时，然后报 lock_timeout。
  */
 export async function withSectionLock(ref, section, fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
   const lockPath = lockPathOf(ref, section);
-  const started = Date.now();
-  let ownerFd = null;
-  let firstWait = null;
-  while (ownerFd === null) {
+  const token = crypto.randomBytes(8).toString('hex');
+
+  for (const started = Date.now(); ;) {
     try {
-      fs.mkdirSync(lockPath);
+      fs.mkdirSync(lockPath); // 独占创建；已存在必然抛 EEXIST
+      break;
     } catch (error) {
       if (error.code !== 'EEXIST') {
         throw new ToolError('lock_failed', '无法创建小节 ' + section + ' 的锁（' + error.code + '）');
       }
-      if (tryReclaimLock(lockPath, { staleMs })) continue;
       if (Date.now() - started > timeoutMs) {
-        throw new ToolError('lock_timeout', '小节 ' + section + ' 正在被其它进程写入，等锁超时（' + timeoutMs + ' ms），请稍后重试');
+        const { state } = inspectLock(lockPath);
+        const hint = state === 'stale' || state === 'orphan' || state === 'broken'
+          ? '；锁目录看起来是残留（' + state + '），数据不会被自动修复：确认没有进程在写该小节后，手动删除 references/.' + section + '.lock 再重试'
+          : '';
+        throw new ToolError('lock_timeout', '小节 ' + section + ' 正在被其它进程写入，等锁超时（' + timeoutMs + ' ms）' + hint);
       }
-      firstWait = firstWait ?? Date.now();
       await sleep(jitter(15, 25));
-      continue;
-    }
-    try {
-      ownerFd = fs.openSync(path.join(lockPath, 'owner.json'), 'wx');
-      const info = { pid: process.pid, token: crypto.randomBytes(6).toString('hex'), at: new Date().toISOString(), host: process.env.COMPUTERNAME || '' };
-      fs.writeSync(ownerFd, JSON.stringify(info));
-    } catch (error) {
-      // 建了目录却写不出 owner.json：自己收拾干净再报错
-      if (ownerFd !== null) { try { fs.closeSync(ownerFd); } catch { /* ignore */ } ownerFd = null; }
-      try { fs.rmSync(lockPath, { recursive: true, force: true }); } catch { /* ignore */ }
-      throw new ToolError('lock_failed', '无法写小节 ' + section + ' 的锁信息（' + (error && error.code) + '）');
     }
   }
+
+  let ownerFd = null;
+  try {
+    ownerFd = fs.openSync(path.join(lockPath, 'owner.json'), 'wx');
+    fs.writeSync(ownerFd, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }));
+  } catch (error) {
+    if (ownerFd !== null) { try { fs.closeSync(ownerFd); } catch { /* ignore */ } ownerFd = null; }
+    // 只有「目录是空的」才收拾：那说明里面还没有任何人的 owner.json，不会误删别人的锁。
+    // 其它情况（owner.json 已存在、磁盘/权限错误）一律保留并报错，宁可留残留锁。
+    let ownEmptyDir = false;
+    try { ownEmptyDir = fs.readdirSync(lockPath).length === 0; } catch { ownEmptyDir = false; }
+    if (ownEmptyDir) { try { fs.rmdirSync(lockPath); } catch { /* ignore */ } }
+    throw new ToolError('lock_failed', '无法写小节 ' + section + ' 的锁信息（' + (error && error.code) + '）'
+      + (ownEmptyDir ? '' : '；锁目录已保留，确认没有进程在写后可手动删除'));
+  }
+
   try {
     return await fn();
   } finally {
     if (ownerFd !== null) { try { fs.closeSync(ownerFd); } catch { /* ignore */ } }
-    try { fs.rmSync(lockPath, { recursive: true, force: true }); } catch (error) { log('释放锁失败：' + (error && error.code)); }
+    releaseOwnLock(lockPath, token);
   }
 }
 
@@ -481,6 +578,11 @@ export function writeAtomic(file, text, options = {}) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw new ToolError('write_failed', '替换小节文件失败（' + (error && error.code) + '）');
   }
+}
+
+/** 内容 hash：sha256 前 16 位十六进制，够当乐观锁用。 */
+export function shortHash(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
 }
 
 function sectionPath(ref, section) {
@@ -569,6 +671,9 @@ export function toolGet(args, ctx) {
 export function toolSearch(args, ctx) {
   if (typeof args.query !== 'string' || args.query.trim() === '') throw new Error('query 不能为空');
   const query = args.query.trim();
+  if (query.length > MAX_QUERY_CHARS) {
+    throw new Error('query 过长（上限 ' + MAX_QUERY_CHARS + ' 字符，收到 ' + query.length + ' 字符）');
+  }
   const contextLines = args.context === undefined ? 1 : Number(args.context);
   if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > MAX_SEARCH_CONTEXT) {
     throw new Error('context 必须是 0–' + MAX_SEARCH_CONTEXT + ' 的整数');
@@ -618,10 +723,14 @@ export function toolSearch(args, ctx) {
 }
 
 export async function toolAppend(args, ctx) {
-  const { section, fact, source, kind } = validateFactArgs(args, ctx.config.sections);
+  const { section, fact, source, kind, expectedHash } = validateFactArgs(args, ctx.config.sections);
   return withSectionLock(ctx.config.ref, section, async () => {
     const read = readSectionText(ctx.config.ref, section);
     if (!read.exists) throw new ToolError('missing_section', '小节不可用：' + section + '（文件不存在，可先用 machine_init 创建）');
+    // 调用方给了 expected_hash 就必须匹配：持锁后重新读一次，防止覆盖别人（含手工编辑）刚写的内容
+    if (expectedHash && !read.hash.startsWith(expectedHash)) {
+      throw new ToolError('content_conflict', '小节 ' + section + ' 的内容在读取后已被改动（hash 不一致），未写入；请重新 machine_get 后再追加');
+    }
     const text = read.text;
     const candidate = { date: ctx.today, kind, fact, source };
     if (findDuplicate(text, candidate)) {
@@ -631,6 +740,7 @@ export async function toolAppend(args, ctx) {
         appended: false,
         already_exists: true,
         verified: parseVerified(text).value,
+        hash: read.hash.slice(0, 16),
         line: formatFactLine(candidate),
       };
     }
@@ -641,6 +751,7 @@ export async function toolAppend(args, ctx) {
       throw new ToolError('too_large', '小节 ' + section + ' 追加后会超过上限 ' + MAX_SECTION_BYTES + ' 字节，拒绝写入；请人工拆分该文件');
     }
     writeAtomic(read.resolved.file, next, { tmpDir: lockPathOf(ctx.config.ref, section) });
+    const nextHash = shortHash(Buffer.from(next, 'utf8'));
     let stat = null;
     try { stat = fs.statSync(read.resolved.file); } catch { stat = null; }
     const meta = metaOf(section, next, stat, ctx);
@@ -652,9 +763,10 @@ export async function toolAppend(args, ctx) {
       verified: meta.verified,
       verifiedStatus: meta.verifiedStatus,
       modified: meta.modified,
+      hash: nextHash,
       line,
     };
-  }, { timeoutMs: ctx.config.lockTimeoutMs, staleMs: ctx.config.lockStaleMs });
+  }, { timeoutMs: ctx.config.lockTimeoutMs });
 }
 
 /** 把失败原因归成固定几类，绝不回传原始错误文本（里面可能有路径）。 */
@@ -706,7 +818,7 @@ export async function toolInit(args, ctx) {
         const fd = fs.openSync(file, 'wx'); // 'wx'：文件已存在就失败，绝不覆盖
         try { fs.writeFileSync(fd, body, 'utf8'); } finally { fs.closeSync(fd); }
         created.push(section);
-      }, { timeoutMs: ctx.config.lockTimeoutMs, staleMs: ctx.config.lockStaleMs });
+      }, { timeoutMs: ctx.config.lockTimeoutMs });
     } catch (error) {
       failed.push({ section, ...classifyInitError(error) });
     }
@@ -786,7 +898,7 @@ export function buildTools(ctx) {
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: '关键词，大小写不敏感' },
+          query: { type: 'string', maxLength: MAX_QUERY_CHARS, description: '关键词，大小写不敏感，最多 ' + MAX_QUERY_CHARS + ' 字符' },
           section: { type: 'string', enum: ctx.config.sections, description: '只在某一节里搜（可省略）' },
           context: { type: 'integer', minimum: 0, maximum: MAX_SEARCH_CONTEXT, description: '上下文行数，默认 1' },
         },
@@ -823,7 +935,9 @@ export function buildTools(ctx) {
         + 'kind 必填：measured=自己跑命令看到的；user_reported=用户说的；documented=官方文档写的。'
         + 'source 写可追溯来源（命令与读数、用户明确确认、文档名），不要写「互联网」「AI 判断」这类没有信息量的来源。'
         + '同一配置可以有多条不同日期的观测：新观测不会删除旧观测，也不代表旧观测当时是错的。'
-        + '同一天、同事实、同来源、同类别的重复追加返回 already_exists=true 且不写入；换一天重试会再写一条（本工具不是幂等的）。',
+        + '同一天、同事实、同来源、同类别的重复追加返回 already_exists=true 且不写入；换一天重试会再写一条（本工具不是幂等的）。'
+        + 'expected_hash 可选：填 machine_get 拿到的 hash，服务会在持锁后核对，文件已被别人（含手工编辑）改过就返回 content_conflict 且不写入。'
+        + '注意 hash 只能发现「校验时已经发生」的改动，不是编辑器级的互斥锁：本服务正在写同一小节时不要同时手工编辑该文件。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -831,6 +945,7 @@ export function buildTools(ctx) {
           fact: { type: 'string', maxLength: MAX_FACT_CHARS, description: '一句事实，写读数或结论，不能含换行' },
           source: { type: 'string', maxLength: MAX_SOURCE_CHARS, description: '可追溯来源：命令与读数、用户原话、文档名（必填）' },
           kind: { type: 'string', enum: KINDS, description: '必填。measured=实测；user_reported=用户提供；documented=官方文档' },
+          expected_hash: { type: 'string', minLength: 16, maxLength: 64, pattern: '^[0-9a-fA-F]{16,64}$', description: '可选。机器上该小节读到的 hash（machine_get 返回的 hash 前缀或完整值）；给了就必须一致，否则返回 content_conflict' },
         },
         required: ['section', 'fact', 'source', 'kind'],
         additionalProperties: false,
@@ -845,6 +960,7 @@ export function buildTools(ctx) {
           verified: { type: ['string', 'null'] },
           verifiedStatus: { type: 'string' },
           modified: { type: ['string', 'null'] },
+          hash: { type: 'string' },
           line: { type: 'string' },
         },
       },
@@ -1033,6 +1149,12 @@ export function startServer(env = process.env) {
   rl.on('line', (line) => {
     const raw = line.trim();
     if (raw === '') return;
+    if (Buffer.byteLength(raw, 'utf8') > MAX_MESSAGE_BYTES) {
+      // 超限消息不进 JSON.parse，也不让服务退出
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '消息过大：单条 JSON-RPC 上限 ' + MAX_MESSAGE_BYTES + ' 字节' } });
+      log('收到超长消息（' + Buffer.byteLength(raw, 'utf8') + ' 字节），已拒绝');
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(raw);

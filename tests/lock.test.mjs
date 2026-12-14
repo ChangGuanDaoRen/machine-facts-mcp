@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startServer, asJson } from './helpers.mjs';
-import { withSectionLock, lockPathOf, readLockOwner } from '../server.mjs';
+import { withSectionLock, lockPathOf, readLockOwner, inspectLock } from '../server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.join(HERE, '..', 'server.mjs');
@@ -34,21 +34,21 @@ async function appendWithRetry(srv, args, attempts = 12) {
 }
 
 /** 直接以「抢锁」为唯一目的的极简子进程：抢到就写一条，抢不到就报错。 */
-function spawnLockWorker(ref, section, fact, staleMs = 1000) {
+function spawnLockWorker(ref, section) {
   const code = `
     import { withSectionLock } from ${JSON.stringify(SERVER_URL)};
     import fs from 'node:fs';
     import path from 'node:path';
-    const [ref, section, fact] = process.argv.slice(1);
+    const [ref, section] = process.argv.slice(1);
     try {
       const r = await withSectionLock(ref, section, async () => {
         await new Promise((r) => setTimeout(r, 5));
         return 'held';
-      }, { timeoutMs: 30000, staleMs: ${staleMs} });
+      }, { timeoutMs: 30000 });
       process.stdout.write(JSON.stringify({ ok: true, r }));
     } catch (e) { process.stdout.write(JSON.stringify({ ok: false, message: e.message })); }
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', code, ref, section, fact], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code, ref, section], { stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (c) => { out += c; });
@@ -62,7 +62,7 @@ function spawnLockWorker(ref, section, fact, staleMs = 1000) {
 test('8 个独立进程同时争抢同一把锁：无两个同时持锁，全部收尾干净', async (t) => {
   const root = makeRoot(t, 'lock8');
   const ref = path.join(root, 'references');
-  const results = await Promise.all(Array.from({ length: 8 }, (_, i) => spawnLockWorker(ref, 'core', 'w' + i)));
+  const results = await Promise.all(Array.from({ length: 8 }, () => spawnLockWorker(ref, 'core')));
   assert.ok(results.every((r) => r.ok === true), JSON.stringify(results.filter((r) => !r.ok)));
   assert.deepEqual(fs.readdirSync(ref), [], '锁目录或临时文件残留：' + fs.readdirSync(ref).join(','));
 });
@@ -79,7 +79,7 @@ test('互斥证明：每个子进程持锁期间写入自己的进入/退出标�
       fs.appendFileSync(log, tag + '-in\\n');
       await new Promise((r) => setTimeout(r, 40));
       fs.appendFileSync(log, tag + '-out\\n');
-    }, { timeoutMs: 30000, staleMs: 1000 });
+    }, { timeoutMs: 30000 });
   `;
   const log = path.join(root, 'log.txt');
   const run = (tag) => new Promise((resolve, reject) => {
@@ -101,15 +101,17 @@ test('互斥证明：每个子进程持锁期间写入自己的进入/退出标�
   assert.equal(events.length, 8);
 });
 
-test('持有者被强杀后：新进程能回收残留锁并写入成功', async (t) => {
+test('持有者被强杀后：残留锁保留，新进程不抢占，只能人工删锁后恢复', async (t) => {
   const root = makeRoot(t, 'lockkill');
   const ref = path.join(root, 'references');
-  fs.writeFileSync(path.join(ref, 'core.md'), '# core — 强杀测试（复核：2026-01-01）\n', 'utf8');
+  const file = path.join(ref, 'core.md');
+  fs.writeFileSync(file, '# core — 强杀测试（复核：2026-01-01）\n', 'utf8');
+  const before = fs.readFileSync(file, 'utf8');
 
   // 一个持有锁然后挂死的进程
   const holder = spawn(process.execPath, ['--input-type=module', '-e', `
     import { withSectionLock } from ${JSON.stringify(SERVER_URL)};
-    await withSectionLock(${JSON.stringify(ref)}, 'core', () => new Promise(() => {}), { timeoutMs: 1000, staleMs: 500 });
+    await withSectionLock(${JSON.stringify(ref)}, 'core', () => new Promise(() => {}), { timeoutMs: 1000 });
   `], { stdio: ['ignore', 'ignore', 'ignore'] });
   const lock = lockPathOf(ref, 'core');
   const started = Date.now();
@@ -123,42 +125,55 @@ test('持有者被强杀后：新进程能回收残留锁并写入成功', async
   holder.kill('SIGKILL'); // Windows 上等价于 TerminateProcess
   await new Promise((r) => holder.once('exit', r));
 
-  const srv = startServer({ MACHINE_ROOT: root, MACHINE_LOCK_STALE_MS: '200', MACHINE_LOCK_TIMEOUT_MS: '5000' });
+  // 1) 残留锁还在，且状态是 stale（pid 已不存在）
+  const info = inspectLock(lock);
+  assert.equal(info.state, 'stale');
+  assert.equal(info.owner.token, owner.token);
+
+  // 2) 新进程不会擅自回收：明确超时，文件一个字节都没变
+  const srv = startServer({ MACHINE_ROOT: root, MACHINE_LOCK_TIMEOUT_MS: '400' });
   t.after(() => srv.close());
-  const res = await appendWithRetry(srv, { section: 'core', fact: '强杀之后写入', source: 'test', kind: 'measured' });
-  assert.equal(res.appended, true);
-  const text = fs.readFileSync(path.join(ref, 'core.md'), 'utf8');
-  assert.ok(text.includes('强杀之后写入'));
+  const blocked = await srv.call('machine_append', { section: 'core', fact: '强杀之后写入', source: 'test', kind: 'measured' });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /等锁超时/);
+  assert.match(blocked.content[0].text, /手动删除/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before, '锁被绕过了');
+  assert.equal(fs.existsSync(lock), true, '残留锁被自动删了');
+
+  // 3) 人工确认没有进程在写，删掉锁目录后恢复正常
+  fs.rmSync(lock, { recursive: true, force: true });
+  const ok = asJson(await srv.call('machine_append', { section: 'core', fact: '人工恢复后写入', source: 'test', kind: 'measured' }));
+  assert.equal(ok.appended, true);
+  assert.ok(fs.readFileSync(file, 'utf8').includes('人工恢复后写入'));
   assert.equal(fs.existsSync(lock), false);
-  assert.deepEqual(fs.readdirSync(ref).filter((f) => f.includes('.lock') || f.includes('.mf-tmp')), []);
+  assert.deepEqual(fs.readdirSync(ref).filter((f) => f !== 'core.md'), []);
 });
 
-test('过期锁回收竞态：多个进程同时判定残留，只有一个抢到，写入全部成功且不重复', async (t) => {
+test('多进程同时遇到残留锁：全部超时，谁都不删那把锁', async (t) => {
   const root = makeRoot(t, 'lockrace');
   const ref = path.join(root, 'references');
-  fs.writeFileSync(path.join(ref, 'core.md'), '# core — 竞态（复核：2026-01-01）\n', 'utf8');
+  const file = path.join(ref, 'core.md');
+  fs.writeFileSync(file, '# core — 竞态（复核：2026-01-01）\n', 'utf8');
+  const before = fs.readFileSync(file, 'utf8');
 
   const lock = lockPathOf(ref, 'core');
   fs.mkdirSync(lock);
-  fs.writeFileSync(path.join(lock, 'owner.json'), '{"pid":999999,"token":"dead"}', 'utf8');
+  fs.writeFileSync(path.join(lock, 'owner.json'), '{"pid":999999,"token":"dead","at":"2026-01-01T00:00:00.000Z"}', 'utf8');
   fs.writeFileSync(path.join(lock, 'payload.tmp'), '半截内容', 'utf8');
   const past = new Date(Date.now() - 120000);
   fs.utimesSync(lock, past, past);
 
-  const a = startServer({ MACHINE_ROOT: root, MACHINE_LOCK_STALE_MS: '1000', MACHINE_LOCK_TIMEOUT_MS: '10000' });
-  const b = startServer({ MACHINE_ROOT: root, MACHINE_LOCK_STALE_MS: '1000', MACHINE_LOCK_TIMEOUT_MS: '10000' });
-  t.after(() => Promise.all([a.close(), b.close()]));
-  const results = await Promise.all([
-    ...Array.from({ length: 4 }, (_, i) => appendWithRetry(a, { section: 'core', fact: 'race-a' + i, source: 'test', kind: 'measured' })),
-    ...Array.from({ length: 4 }, (_, i) => appendWithRetry(b, { section: 'core', fact: 'race-b' + i, source: 'test', kind: 'measured' })),
-  ]);
-  assert.equal(results.filter((r) => r.appended).length, 8);
-  const facts = fs.readFileSync(path.join(ref, 'core.md'), 'utf8').split(/\r?\n/).filter((l) => l.startsWith('- '));
-  assert.equal(facts.length, 8);
-  assert.equal(new Set(facts).size, 8, '出现重复记录');
-  assert.equal(fs.existsSync(lock), false);
-  const leftovers = fs.readdirSync(ref).filter((f) => f !== 'core.md');
-  assert.deepEqual(leftovers, [], '残留：' + leftovers.join(','));
+  const servers = [0, 1].map(() => startServer({ MACHINE_ROOT: root, MACHINE_LOCK_TIMEOUT_MS: '300' }));
+  t.after(() => Promise.all(servers.map((s) => s.close())));
+  const results = await Promise.all(servers.flatMap((srv, s) => Array.from({ length: 3 }, (_, i) => srv.call(
+    'machine_append', { section: 'core', fact: 'race-' + s + '-' + i, source: 'test', kind: 'measured' },
+  ))));
+  assert.equal(results.every((r) => r.isError === true), true, '有写入绕过了残留锁');
+  assert.equal(results.every((r) => /等锁超时/.test(r.content[0].text)), true);
+  assert.equal(fs.existsSync(lock), true, '残留锁被自动删了');
+  assert.equal(readLockOwner(lock).token, 'dead');
+  assert.equal(fs.readFileSync(file, 'utf8'), before, '文件被写了');
+  assert.equal(fs.existsSync(path.join(lock, 'payload.tmp')), true, '残留的临时文件被清理了');
 });
 
 test('锁目录被外来进程占成普通文件：报明确错误，不删别人的东西', async (t) => {
@@ -222,7 +237,6 @@ test('端到端高并发：6 个服务进程共 30 次追加，全部落盘、�
   const servers = Array.from({ length: 6 }, () => startServer({
     MACHINE_ROOT: root,
     MACHINE_LOCK_TIMEOUT_MS: '20000',
-    MACHINE_LOCK_STALE_MS: '2000',
   }));
   t.after(() => Promise.all(servers.map((s) => s.close())));
 
@@ -248,4 +262,44 @@ test('端到端高并发：6 个服务进程共 30 次追加，全部落盘、�
   assert.equal(facts.every((l) => /^- \d{4}-\d{2}-\d{2} \[measured\] .+（来源：lock\.test）$/.test(l)), true, '出现格式损坏的行');
   const leftovers = fs.readdirSync(ref).filter((f) => f !== 'core.md');
   assert.deepEqual(leftovers, [], '残留：' + leftovers.join(','));
+});
+
+test('owner.json 写不出来：报 lock_failed，不宽泛删除目录里的东西', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-lockowner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lock = lockPathOf(dir, 'core');
+
+  // 精确注入：只让创建 owner.json 失败，其余文件系统行为保持真实
+  const original = fs.openSync;
+  const patched = function patched(p, ...rest) {
+    if (String(p).endsWith('owner.json')) {
+      const error = new Error('EACCES: 注入的权限错误');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return original.call(fs, p, ...rest);
+  };
+  fs.openSync = patched;
+  try {
+    await assert.rejects(
+      () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 300 }),
+      (error) => error.code === 'lock_failed' && /EACCES/.test(error.message),
+    );
+  } finally {
+    fs.openSync = original;
+  }
+  // 目录是我们刚建的、里面什么都没有：允许收拾自己留下的空目录
+  assert.equal(fs.existsSync(lock), false);
+  // 之后能正常加锁，说明没有卡死
+  assert.equal(await withSectionLock(dir, 'core', async () => 'ok', { timeoutMs: 500 }), 'ok');
+
+  // 对照：目录里已经有别人的东西时，任何路径都不许删它
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: 999999, token: 'theirs' }), 'utf8');
+  await assert.rejects(
+    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 200 }),
+    /等锁超时/,
+  );
+  assert.equal(fs.existsSync(lock), true);
+  assert.equal(readLockOwner(lock).token, 'theirs');
 });

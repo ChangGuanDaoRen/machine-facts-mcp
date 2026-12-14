@@ -148,3 +148,22 @@ test('initialize 保持 Pi 兼容：旧协议版本被接受，未知版本回�
   assert.equal(unknown.protocolVersion, '2025-11-25');
   assert.equal(unknown.capabilities.tools.listChanged, false);
 });
+
+test('stdio：单条消息超上限被拒绝，不进 JSON.parse，服务不退出', async (t) => {
+  const { srv } = setup(t);
+  const before = srv.received.length;
+  const huge = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"' + 'x'.repeat(300 * 1024) + '"}}';
+  assert.ok(Buffer.byteLength(huge) > 256 * 1024);
+  srv.sendRaw(huge);
+  const res = await lineAt(srv, before);
+  assert.equal(res.error.code, -32600);
+  assert.equal(res.id, null);
+  assert.match(res.error.message, /上限/);
+  assert.equal(res.error.message.includes('C:'), false, '错误信息里出现路径');
+  assert.equal(srv.child.exitCode, null, '服务退出了');
+  const ok = await srv.request('ping');
+  assert.deepEqual(ok.result, {});
+  // 正常大小的消息照旧
+  const tools = await srv.request('tools/list', {});
+  assert.equal(tools.result.tools.length, 5);
+});

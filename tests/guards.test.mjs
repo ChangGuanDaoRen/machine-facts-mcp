@@ -309,3 +309,133 @@ test('machine_init：同名条目是目录时按 not_a_file 报错，不覆盖',
   assert.equal(res.failed[0].code, 'not_a_file');
   assert.equal(fs.lstatSync(path.join(ref, 'core.md')).isDirectory(), true);
 });
+
+/* ------------------------------------------------------------ expected_hash */
+
+test('expected_hash：一致时正常追加，返回新 hash', async (t) => {
+  const root = makeRoot(t, 'hashok');
+  const file = path.join(root, 'references', 'core.md');
+  mkfile(file, '# core（复核：2026-01-01）\n正文\n');
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+  const got = asJson(await srv.call('machine_get', { section: 'core' }));
+  const res = asJson(await srv.call('machine_append', {
+    section: 'core', fact: '带 hash 的追加', source: 'test', kind: 'measured', expected_hash: got.hash,
+  }));
+  assert.equal(res.appended, true);
+  assert.match(res.hash, /^[0-9a-f]{16}$/);
+  assert.notEqual(res.hash, got.hash);
+  assert.ok(fs.readFileSync(file, 'utf8').includes('带 hash 的追加'));
+});
+
+test('expected_hash：文件被手工改过就拒绝写入（content_conflict），原内容不动', async (t) => {
+  const root = makeRoot(t, 'hashconflict');
+  const file = path.join(root, 'references', 'core.md');
+  mkfile(file, '# core（复核：2026-01-01）\n原始\n');
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+  const got = asJson(await srv.call('machine_get', { section: 'core' }));
+
+  // 模拟用户用编辑器改了文件
+  mkfile(file, '# core（复核：2026-01-01）\n原始\n- 2026-01-01 [measured] 手写的（来源：编辑器）\n');
+  const afterEdit = fs.readFileSync(file, 'utf8');
+
+  const res = await srv.call('machine_append', {
+    section: 'core', fact: '不该写进去', source: 'test', kind: 'measured', expected_hash: got.hash,
+  });
+  assert.equal(res.isError, true);
+  assert.match(textOf(res), /content_conflict|已被改动/);
+  assert.equal(fs.readFileSync(file, 'utf8'), afterEdit, '冲突时改了文件');
+  assert.equal(textOf(res).includes(fs.readFileSync(file, 'utf8')), false);
+});
+
+test('expected_hash：格式不对直接报参数错误；不传则维持原行为', async (t) => {
+  const root = makeRoot(t, 'hasharg');
+  const file = path.join(root, 'references', 'core.md');
+  mkfile(file, '# core\n');
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+
+  for (const bad of ['xyz', '123', 42, 'g'.repeat(16), 'a'.repeat(65)]) {
+    const res = await srv.call('machine_append', {
+      section: 'core', fact: 'f', source: 'test', kind: 'measured', expected_hash: bad,
+    });
+    assert.equal(res.isError, true, '应拒绝：' + String(bad));
+    assert.match(textOf(res), /expected_hash/);
+  }
+  const noHash = asJson(await srv.call('machine_append', { section: 'core', fact: '不带 hash', source: 'test', kind: 'measured' }));
+  assert.equal(noHash.appended, true);
+});
+
+test('expected_hash 出现在 inputSchema 与工具描述里', async (t) => {
+  const root = makeRoot(t, 'hashschema');
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+  const append = (await srv.request('tools/list', {})).result.tools.find((x) => x.name === 'machine_append');
+  assert.ok(append.inputSchema.properties.expected_hash, '缺 expected_hash 参数');
+  assert.equal(append.inputSchema.properties.expected_hash.maxLength, 64);
+  assert.match(append.description, /expected_hash/);
+  assert.match(append.description, /不要同时手工编辑/);
+});
+
+/* ------------------------------------------------------------ 查询长度 */
+
+test('machine_search：query 超过 500 字符明确报错，schema 同步', async (t) => {
+  const root = makeRoot(t, 'querylen');
+  mkfile(path.join(root, 'references', 'core.md'), '# core\n正文\n');
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+  const long = 'x'.repeat(501);
+  const res = await srv.call('machine_search', { query: long });
+  assert.equal(res.isError, true);
+  assert.match(textOf(res), /500/);
+  const ok = asJson(await srv.call('machine_search', { query: 'x'.repeat(500) }));
+  assert.equal(ok.hits, 0);
+  const tool = (await srv.request('tools/list', {})).result.tools.find((x) => x.name === 'machine_search');
+  assert.equal(tool.inputSchema.properties.query.maxLength, 500);
+});
+
+/* ------------------------------------------------------------ 有界读取 */
+
+test('有界读取：只申请 maxBytes + 1，超过即 too_large，且 fd 都被关掉', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, 'x'.repeat(900));
+  // 上限设成 100 字节：必须报 too_large，而不是先读 900 字节再判断
+  assert.throws(() => readSectionText(ref, 'core', { maxBytes: 100 }), (error) => error.code === 'too_large');
+  // 上限 1000：能读到全部 900 字节
+  const read = readSectionText(ref, 'core', { maxBytes: 1000 });
+  assert.equal(read.bytesRead, 900);
+  assert.equal(read.text.length, 900);
+  assert.equal(read.hash.length, 64);
+  // 反复读 + 反复失败，不应累积句柄（读路径 finally 里关 fd）
+  for (let i = 0; i < 500; i += 1) {
+    readSectionText(ref, 'core', { maxBytes: 1000 });
+    try { readSectionText(ref, 'core', { maxBytes: 10 }); } catch { /* 预期 */ }
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('有界读取：打开后文件被替换或权限变化，返回可理解的错误', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, '# core\n');
+  const read = readSectionText(ref, 'core');
+  assert.equal(read.exists, true);
+  // 换成目录：lstat 阶段就拦下
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.throws(() => readSectionText(ref, 'core'), (error) => error.code === 'not_a_file');
+  fs.rmdirSync(file);
+  // 消失
+  assert.equal(readSectionText(ref, 'core').exists, false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('O_NOFOLLOW 支持情况被如实标出（Windows 上不靠它）', async () => {
+  const { OPEN_NOFOLLOW_SUPPORTED } = await import('../server.mjs');
+  assert.equal(typeof OPEN_NOFOLLOW_SUPPORTED, 'boolean');
+  assert.equal(OPEN_NOFOLLOW_SUPPORTED, process.platform !== 'win32');
+});

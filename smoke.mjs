@@ -107,6 +107,19 @@ try {
   const dup = asJson(await callTool('machine_append', { section: 'core', fact: '冒烟测试写入的一行', source: 'smoke.mjs', kind: 'measured' }));
   check('重复追加被识别', dup.already_exists === true && dup.appended === false);
 
+  const current = asJson(await callTool('machine_get', { section: 'core' }));
+  const withHash = asJson(await callTool('machine_append', {
+    section: 'core', fact: '带 expected_hash 的追加', source: 'smoke.mjs', kind: 'measured', expected_hash: current.hash,
+  }));
+  check('expected_hash 一致时追加成功', withHash.appended === true && withHash.hash !== current.hash);
+  const conflict = await callTool('machine_append', {
+    section: 'core', fact: '过期的 hash', source: 'smoke.mjs', kind: 'measured', expected_hash: current.hash,
+  });
+  check('expected_hash 过期时报冲突', conflict.isError === true && /content_conflict|已被改动/.test(conflict.content[0].text));
+
+  const longQuery = await callTool('machine_search', { query: 'x'.repeat(501) });
+  check('超长 query 被拒绝', longQuery.isError === true && longQuery.content[0].text.includes('500'));
+
   const after = asJson(await callTool('machine_get', { section: 'core' }));
   check('正文里有追加行', after.text.includes('[measured] 冒烟测试写入的一行'));
   check('modified 是文件修改时间', typeof after.modified === 'string' && after.modified.includes('T'));
@@ -148,6 +161,8 @@ try {
   check('响应里不出现本机路径', leaked.length === 0, leaked.length ? leaked[0].slice(0, 80) : '');
 } catch (error) {
   check('未抛异常', false, error.message);
+  const leftovers = fs.readdirSync(path.join(root, 'references')).filter((f) => f.startsWith('.'));
+  check('没有残留锁/临时文件', leftovers.length === 0, leftovers.join(','));
 } finally {
   if (child.exitCode === null) {
     const exited = new Promise((resolve) => child.once('exit', resolve));

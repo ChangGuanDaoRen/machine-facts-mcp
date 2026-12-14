@@ -10,7 +10,7 @@ import {
   isIsoDate, daysBetween, today, parseVerified, firstLineTitle,
   formatFactLine, parseFactLine, findDuplicate,
   normalizeSection, validateFactArgs,
-  withSectionLock, writeAtomic, SERVER_VERSION, readLockOwner,
+  withSectionLock, writeAtomic, SERVER_VERSION, readLockOwner, inspectLock, releaseOwnLock,
 } from '../server.mjs';
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mf-facts-'));
@@ -119,7 +119,7 @@ test('normalizeSection：去空格转小写，未知小节报错', () => {
 
 test('validateFactArgs：类型、空值、换行、长度、来源、类别', () => {
   const ok = validateFactArgs({ section: 'core', fact: ' 有读数 ', source: ' 命令 ', kind: 'measured' }, DEFAULT_SECTIONS);
-  assert.deepEqual(ok, { section: 'core', fact: '有读数', source: '命令', kind: 'measured' });
+  assert.deepEqual(ok, { section: 'core', fact: '有读数', source: '命令', kind: 'measured', expectedHash: null });
   // v1.2：kind 必填，不再默认 measured
   assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's' }, DEFAULT_SECTIONS), /kind 必填/);
   assert.throws(() => validateFactArgs({ section: 'core', fact: 'a', source: 's', kind: null }, DEFAULT_SECTIONS), /kind 必填/);
@@ -159,7 +159,7 @@ test('withSectionLock：并发第二个调用会超时，释放后可再取', as
   const held = withSectionLock(dir, 'core', () => new Promise((resolve) => { release = resolve; }));
   await new Promise((resolve) => setTimeout(resolve, 30));
   await assert.rejects(
-    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 120, staleMs: 10000 }),
+    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 120 }),
     /正在被其它进程写入/,
   );
   release('done');
@@ -169,16 +169,23 @@ test('withSectionLock：并发第二个调用会超时，释放后可再取', as
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('withSectionLock：残留锁（进程被杀）会被回收', async () => {
+test('withSectionLock：残留锁（进程被杀）不会被自动回收，只会超时报错', async () => {
   const dir = tmpDir();
   const lock = path.join(dir, '.core.lock');
   fs.mkdirSync(lock);
-  // pid 999999 不存在 = 进程已死；锁目录 mtime 拨到 60 秒前
+  // pid 999999 不存在 = 进程已死；锁目录 mtime 拨到 60 秒前，也照样不能抢
   fs.writeFileSync(path.join(lock, 'owner.json'), '{"pid":999999,"token":"dead"}', 'utf8');
   const past = new Date(Date.now() - 60000);
   fs.utimesSync(lock, past, past);
-  assert.equal(await withSectionLock(dir, 'core', async () => 'ok', { timeoutMs: 500, staleMs: 1000 }), 'ok');
-  assert.equal(fs.existsSync(lock), false);
+  await assert.rejects(
+    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 200 }),
+    (error) => error.code === 'lock_timeout' && /手动删除/.test(error.message) && /stale/.test(error.message),
+  );
+  assert.equal(fs.existsSync(lock), true, '残留锁被删了');
+  assert.equal(readLockOwner(lock).token, 'dead', '残留锁内容被改了');
+  // 人工确认后删掉，才能继续
+  fs.rmSync(lock, { recursive: true, force: true });
+  assert.equal(await withSectionLock(dir, 'core', async () => 'ok', { timeoutMs: 500 }), 'ok');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -191,10 +198,49 @@ test('withSectionLock：持有者还活着时，即使锁很旧也不抢', async
   const past = new Date(Date.now() - 600000);
   fs.utimesSync(lock, past, past);
   await assert.rejects(
-    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 200, staleMs: 50 }),
-    /等锁超时/,
+    () => withSectionLock(dir, 'core', async () => 'never', { timeoutMs: 200 }),
+    /等锁超时|lock_timeout/,
   );
   assert.equal(readLockOwner(lock).token, 'alive', '别人的锁被动了');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('inspectLock：absent / active / stale / orphan / broken 分得清', () => {
+  const dir = tmpDir();
+  const lock = path.join(dir, '.core.lock');
+  assert.equal(inspectLock(lock).state, 'absent');
+
+  fs.mkdirSync(lock);
+  assert.equal(inspectLock(lock).state, 'orphan', '没有 owner.json 应算 orphan');
+  fs.writeFileSync(path.join(lock, 'owner.json'), '{坏 json', 'utf8');
+  assert.equal(inspectLock(lock).state, 'orphan');
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid }), 'utf8');
+  assert.equal(inspectLock(lock).state, 'orphan', '缺 token 应算 orphan');
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, token: 't' }), 'utf8');
+  assert.equal(inspectLock(lock).state, 'active');
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: 999999, token: 't' }), 'utf8');
+  assert.equal(inspectLock(lock).state, 'stale');
+  fs.rmSync(lock, { recursive: true, force: true });
+
+  fs.writeFileSync(lock, '不是目录', 'utf8');
+  assert.equal(inspectLock(lock).state, 'broken');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('releaseOwnLock：token 对不上就不删（防误删别人的锁）', () => {
+  const dir = tmpDir();
+  const lock = path.join(dir, '.core.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: 4242, token: 'theirs' }), 'utf8');
+  assert.equal(releaseOwnLock(lock, 'mine'), false);
+  assert.equal(fs.existsSync(lock), true);
+  assert.equal(readLockOwner(lock).token, 'theirs');
+  assert.equal(releaseOwnLock(lock, 'theirs'), true);
+  assert.equal(fs.existsSync(lock), false);
+  // owner.json 没了也不删（读不到就说明不确定是谁的）
+  fs.mkdirSync(lock);
+  assert.equal(releaseOwnLock(lock, 'mine'), false);
+  assert.equal(fs.existsSync(lock), true);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
