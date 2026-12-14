@@ -10,7 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER = new URL('./server.mjs', import.meta.url);
-const EXPECTED_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+// 有 package.json 就用它；单独拷到工具目录（没有 package.json）时退回服务自带版本号
+const EXPECTED_VERSION = await (async () => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+  } catch {
+    return (await import('./server.mjs')).SERVER_VERSION;
+  }
+})();
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'machine-facts-smoke-'));
 const child = spawn(process.execPath, [SERVER.pathname.replace(/^\/([A-Za-z]:)/, '$1')], {
