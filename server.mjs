@@ -26,7 +26,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 export const SERVER_NAME = 'machine-facts';
-export const SERVER_VERSION = '1.3.0';
+export const SERVER_VERSION = '1.3.1';
 export const DEFAULT_SECTIONS = ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects'];
 export const DEFAULT_STALE_DAYS = 30;
 export const KINDS = ['measured', 'user_reported', 'documented'];
@@ -324,7 +324,8 @@ const OPEN_FLAGS = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
  * 读取小节正文，内存里最多只有 maxBytes + 1 字节。
  *
  * 步骤：lstat（拒符号链接/非普通文件）→ realpath 边界 → O_NOFOLLOW 打开 →
- * fstat 判大小 → 只读 maxBytes + 1 → fstat 复检 → 关闭。
+ * fstat 判大小 → 最多读 maxBytes + 1 → fstat 复检（大小变了就报 content_changed）→ 关闭。
+ * 缓冲区一次按 maxBytes + 1 分配，所以打开后文件长大也不会被截断。
  * 文件被删/被换/权限变化都转成可读的 ToolError 或 exists:false，不抛原始异常。
  */
 export function readSectionText(ref, section, options = {}) {
@@ -355,8 +356,10 @@ export function readSectionText(ref, section, options = {}) {
       throw new ToolError('too_large', '小节 ' + section + ' 有 ' + before.size + ' 字节，超过上限 ' + maxBytes + '，拒绝读取；请人工拆分该文件');
     }
 
-    // 只申请 maxBytes + 1 字节：多读的那 1 字节用来判断「打开后文件又变大了」
-    const chunk = Buffer.allocUnsafe(Math.min(before.size, maxBytes) + 1);
+    // 缓冲区固定按上限分配（maxBytes + 1），不依赖首次 fstat 的大小：
+    // 否则「fstat 之后文件变大、但变大后仍未超过上限」时，只会读到旧大小附近的数据，
+    // 然后拿着不完整的正文算 hash 返回——那是静默截断，machine_append 会据此覆盖掉后半截。
+    const chunk = Buffer.allocUnsafe(maxBytes + 1);
     let total = 0;
     while (total < chunk.length) {
       let n;
@@ -365,17 +368,21 @@ export function readSectionText(ref, section, options = {}) {
       } catch (error) {
         throw new ToolError('io_error', '读取小节 ' + section + ' 失败（' + error.code + '）');
       }
-      if (n === 0) break;
+      if (n === 0) break; // EOF
       total += n;
     }
     if (total > maxBytes) {
       throw new ToolError('too_large', '小节 ' + section + ' 读取时已超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
     }
 
+    // 读完再复检：文件在读取期间长大了（或多/少读到字节），就不返回任何正文
     let after = null;
     try { after = fs.fstatSync(fd); } catch { after = null; }
     if (after && after.size > maxBytes) {
       throw new ToolError('too_large', '小节 ' + section + ' 在读取过程中超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
+    }
+    if (after && after.size !== total) {
+      throw new ToolError('content_changed', '小节 ' + section + ' 在读取过程中被改写（读到 ' + total + ' 字节，文件现在是 ' + after.size + ' 字节），本次不返回正文；请重试');
     }
 
     const data = chunk.subarray(0, total);

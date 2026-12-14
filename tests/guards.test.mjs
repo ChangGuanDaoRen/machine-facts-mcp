@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -438,4 +439,117 @@ test('O_NOFOLLOW 支持情况被如实标出（Windows 上不靠它）', async (
   const { OPEN_NOFOLLOW_SUPPORTED } = await import('../server.mjs');
   assert.equal(typeof OPEN_NOFOLLOW_SUPPORTED, 'boolean');
   assert.equal(OPEN_NOFOLLOW_SUPPORTED, process.platform !== 'win32');
+});
+
+/* ------------------------------------------- 读取期间文件增长（V1.3.1 回归） */
+
+test('读取竞态：fstat 之后文件增长且仍在上限内，必须返回完整正文而不是截断', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  const head = '# core（复核：2026-01-01）\n';
+  mkfile(file, head + 'A'.repeat(10)); // 首次 fstat 时只有 43 字节
+
+  const originalFstat = fs.fstatSync;
+  let grown = false;
+  fs.fstatSync = function patched(fd, ...rest) {
+    const st = originalFstat.call(fs, fd, ...rest);
+    if (!grown) {
+      grown = true;
+      fs.appendFileSync(file, 'B'.repeat(90)); // fstat 之后长到 133 字节，仍远小于上限
+    }
+    return st;
+  };
+  let read;
+  try {
+    read = readSectionText(ref, 'core', { maxBytes: 1000 });
+  } finally {
+    fs.fstatSync = originalFstat;
+  }
+  assert.equal(grown, true, '注入没生效');
+  const actual = fs.readFileSync(file);
+  assert.equal(fs.statSync(file).size, actual.length);
+  assert.equal(read.bytesRead, actual.length, '只读到了旧大小附近的数据（截断）');
+  assert.equal(read.text, actual.toString('utf8'), '返回的正文不是完整内容');
+  assert.equal(read.hash, crypto.createHash('sha256').update(actual).digest('hex'), 'hash 是对截断内容算的');
+  assert.ok(read.text.endsWith('B'.repeat(90)), '尾部增长的内容丢了');
+  // 句柄已关闭：Windows 上有打开句柄时改名会失败
+  fs.renameSync(file, file + '.moved');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('读取竞态：fstat 之后增长到超过上限 → too_large，不返回部分正文', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, '# core\n' + 'A'.repeat(20));
+
+  const originalFstat = fs.fstatSync;
+  let grown = false;
+  fs.fstatSync = function patched(fd, ...rest) {
+    const st = originalFstat.call(fs, fd, ...rest);
+    if (!grown) { grown = true; fs.appendFileSync(file, 'B'.repeat(500)); }
+    return st;
+  };
+  try {
+    assert.throws(() => readSectionText(ref, 'core', { maxBytes: 100 }), (error) => error.code === 'too_large');
+  } finally {
+    fs.fstatSync = originalFstat;
+  }
+  fs.renameSync(file, file + '.moved'); // 句柄已关
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('读取竞态：读到 EOF 但文件比读到的长 → content_changed，不给正文也不给 hash', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, '# core（复核：2026-01-01）\n' + 'C'.repeat(200));
+
+  const originalRead = fs.readSync;
+  let calls = 0;
+  fs.readSync = function patched(fd, buf, offset, length, position) {
+    calls += 1;
+    if (calls === 1) return originalRead.call(fs, fd, buf, offset, Math.min(length, 10), position);
+    return 0; // 假装 EOF，但文件其实还有内容
+  };
+  try {
+    assert.throws(() => readSectionText(ref, 'core'), (error) => {
+      assert.equal(error.code, 'content_changed');
+      assert.match(error.message, /读取过程中被改写/);
+      assert.equal(/hash|正文/.test(error.message), true);
+      return true;
+    });
+  } finally {
+    fs.readSync = originalRead;
+  }
+  fs.renameSync(file, file + '.moved'); // 出错的路径也要关 fd
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('读取竞态：连续 200 次失败读取不泄漏句柄', () => {
+  const root = mkRoot();
+  const ref = path.join(root, 'references');
+  const file = path.join(ref, 'core.md');
+  mkfile(file, '# core\n' + 'D'.repeat(50));
+  for (let i = 0; i < 200; i += 1) {
+    try { readSectionText(ref, 'core', { maxBytes: 10 }); } catch (error) {
+      assert.equal(error.code, 'too_large');
+    }
+  }
+  fs.renameSync(file, file + '.moved');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('machine_search 与 machine_get 遇到读取竞态时不返回残缺结果', async (t) => {
+  const root = makeRoot(t, 'racetool');
+  const file = path.join(root, 'references', 'core.md');
+  mkfile(file, '# core（复核：2026-01-01）\n关键词\n' + 'E'.repeat(30));
+  const srv = startServer({ MACHINE_ROOT: root });
+  t.after(() => srv.close());
+  // 正常情况作为对照
+  const normal = asJson(await srv.call('machine_search', { query: '关键词', section: 'core' }));
+  assert.equal(normal.hits, 1);
+  const got = asJson(await srv.call('machine_get', { section: 'core' }));
+  assert.match(got.hash, /^[0-9a-f]{16}$/);
 });

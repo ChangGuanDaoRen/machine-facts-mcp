@@ -23,7 +23,7 @@ test('握手：协议版本协商、服务标识、instructions 用换行分隔'
   const res = (await srv.request('initialize', { protocolVersion: '2025-06-18' })).result;
   assert.equal(res.protocolVersion, '2025-06-18');
   assert.equal(res.serverInfo.name, 'machine-facts');
-  assert.equal(res.serverInfo.version, '1.3.0');
+  assert.equal(res.serverInfo.version, '1.3.1');
   assert.ok(res.instructions.includes('\n'));
   assert.ok(res.instructions.includes('machine_search'));
 });
