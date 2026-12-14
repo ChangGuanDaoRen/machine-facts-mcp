@@ -541,15 +541,16 @@ test('读取竞态：连续 200 次失败读取不泄漏句柄', () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('machine_search 与 machine_get 遇到读取竞态时不返回残缺结果', async (t) => {
+test('machine_search 与 machine_get 正常读取返回有效结果', async (t) => {
   const root = makeRoot(t, 'racetool');
   const file = path.join(root, 'references', 'core.md');
   mkfile(file, '# core（复核：2026-01-01）\n关键词\n' + 'E'.repeat(30));
   const srv = startServer({ MACHINE_ROOT: root });
   t.after(() => srv.close());
-  // 正常情况作为对照
+  // 正常路径：搜索能命中，读全文能拿到完整正文与 hash
   const normal = asJson(await srv.call('machine_search', { query: '关键词', section: 'core' }));
   assert.equal(normal.hits, 1);
   const got = asJson(await srv.call('machine_get', { section: 'core' }));
   assert.match(got.hash, /^[0-9a-f]{16}$/);
+  assert.equal(got.text, fs.readFileSync(file, 'utf8'), '读全文不是完整正文');
 });
