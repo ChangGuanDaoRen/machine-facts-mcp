@@ -9,7 +9,7 @@
 //   · 协议：MCP / JSON-RPC 2.0 over stdio，stdin 一行一条，stdout 一行一条。
 //
 // 环境变量
-//   MACHINE_ROOT        数据根目录，默认本文件所在目录（其下 references/）
+//   MACHINE_ROOT        数据根目录，默认本文件所在目录（其下 references/ 与 RULES.md）
 //   MACHINE_SECTIONS    小节列表，逗号分隔；默认 core,tools,network,pitfalls,accounts,mcp,projects
 //   MACHINE_STALE_DAYS  复核日期超过多少天算过期，默认 30
 //   MACHINE_LOCK_TIMEOUT_MS  等锁的超时，默认 5000
@@ -110,24 +110,45 @@ export function resolveConfig(env = process.env) {
   };
 }
 
+function formatModifiedTime(ms) {
+  const m = new Date(ms);
+  const two = (n) => String(n).padStart(2, '0');
+  return `${m.getFullYear()}-${two(m.getMonth() + 1)}-${two(m.getDate())} `
+    + `${two(m.getHours())}:${two(m.getMinutes())}:${two(m.getSeconds())}`;
+}
+
+function rulesFailure(code, error) {
+  return { ok: false, code, error };
+}
+
+function rulesFailureFromToolError(error) {
+  if (error.code === 'io_error') {
+    const reason = /（([A-Z0-9_]+)）/.exec(error.message);
+    return rulesFailure('unreadable', 'RULES.md 不可读' + (reason ? '（' + reason[1] + '）' : ''));
+  }
+  return rulesFailure(error.code || 'unreadable', error.message);
+}
+
 /**
  * 读全局规则 RULES.md（每次现读：人改完文件，下一次 initialize / machine_rules 就拿到新内容）。
- * 返回 { ok, text, bytes, modified } 或 { ok:false, error }；错误文本不带绝对路径。
+ * 与 machine 小节文件走同一套边界：lstat 拒符号链接/junction、只认普通文件、realpath 边界；
+ * 打开后用同一个 fd 做前后 fstat，读取期间文件发生变化就不返回正文。
+ * 返回 { ok:true, text, bytes, modified } 或 { ok:false, code, error }；错误文本不带绝对路径。
  */
 export function readRules(config) {
-  if (!config || !config.rulesFile) return { ok: false, error: 'RULES.md 未配置' };
+  if (!config || !config.rulesFile) return rulesFailure('not_configured', 'RULES.md 未配置');
   try {
-    const text = fs.readFileSync(config.rulesFile, 'utf8').replace(/^\uFEFF/, '').trim();
-    if (text === '') return { ok: false, error: 'RULES.md 是空的' };
-    const stat = fs.statSync(config.rulesFile);
-    const m = new Date(stat.mtimeMs);
-    const two = (n) => String(n).padStart(2, '0');
-    const modified = `${m.getFullYear()}-${two(m.getMonth() + 1)}-${two(m.getDate())} `
-      + `${two(m.getHours())}:${two(m.getMinutes())}:${two(m.getSeconds())}`;
-    return { ok: true, text, bytes: Buffer.byteLength(text, 'utf8'), modified };
+    const boundary = config.root || path.dirname(config.rulesFile);
+    const resolved = resolvePlainPath(config.rulesFile, boundary, 'RULES.md');
+    if (!resolved.exists) return rulesFailure('not_found', 'RULES.md 不存在');
+    const read = readResolvedText(resolved, { label: 'RULES.md', maxBytes: null, strictStability: true });
+    if (!read.exists) return rulesFailure('not_found', 'RULES.md 不存在');
+    const text = read.text.replace(/^\uFEFF/, '').trim();
+    if (text === '') return rulesFailure('rules_empty', 'RULES.md 是空的');
+    return { ok: true, text, bytes: Buffer.byteLength(text, 'utf8'), modified: formatModifiedTime(read.stat.mtimeMs) };
   } catch (error) {
-    if (error && error.code === 'ENOENT') return { ok: false, error: 'RULES.md 不存在' };
-    return { ok: false, error: 'RULES.md 不可读' };
+    if (error instanceof ToolError) return rulesFailureFromToolError(error);
+    return rulesFailure('unreadable', 'RULES.md 不可读');
   }
 }
 
@@ -289,9 +310,10 @@ export function validateFactArgs(args, sections) {
 
 /** 错误对象带上可分类的 code，便于统一转成给调用方看的文字。 */
 export class ToolError extends Error {
-  constructor(code, message) {
+  constructor(code, message, details = null) {
     super(message);
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -301,36 +323,40 @@ function isInside(child, parent) {
 }
 
 /**
- * 小节文件的真实路径，并确认它没有指到数据目录之外。
+ * 普通文件的真实路径，并确认它没有指到边界目录之外。
  * 不存在返回 exists:false；是符号链接（含 junction）一律拒绝——服务只认普通文件。
+ * 小节文件与 RULES.md 共用这一套边界检查。
  */
-export function resolveSectionPath(ref, section) {
-  const file = path.join(ref, section + '.md');
+function resolvePlainPath(file, boundaryDir, label) {
   let lstat;
   try {
     lstat = fs.lstatSync(file);
   } catch (error) {
     if (error.code === 'ENOENT') return { file, exists: false };
-    throw new ToolError('io_error', '无法访问小节 ' + section + '（' + error.code + '）');
+    throw new ToolError('io_error', '无法访问' + label + '（' + error.code + '）');
   }
   if (lstat.isSymbolicLink()) {
-    throw new ToolError('symlink_rejected', '小节 ' + section + ' 是符号链接或 junction，服务拒绝跟随；请把它换成普通文件');
+    throw new ToolError('symlink_rejected', label + ' 是符号链接或 junction，服务拒绝跟随；请把它换成普通文件');
   }
   if (!lstat.isFile()) {
-    throw new ToolError('not_a_file', '小节 ' + section + ' 不是普通文件，拒绝读写');
+    throw new ToolError('not_a_file', label + ' 不是普通文件，拒绝读写');
   }
   let realFile;
-  let realRef;
+  let realBase;
   try {
     realFile = fs.realpathSync.native(file);
-    realRef = fs.realpathSync.native(ref);
+    realBase = fs.realpathSync.native(boundaryDir);
   } catch (error) {
-    throw new ToolError('io_error', '无法解析小节 ' + section + ' 的路径（' + error.code + '）');
+    throw new ToolError('io_error', '无法解析' + label + ' 的路径（' + error.code + '）');
   }
-  if (!isInside(realFile, realRef)) {
-    throw new ToolError('outside_root', '小节 ' + section + ' 指向数据目录之外，拒绝访问');
+  if (!isInside(realFile, realBase)) {
+    throw new ToolError('outside_root', label + ' 指向数据目录之外，拒绝访问');
   }
-  return { file, realFile, realRef, exists: true, size: lstat.size };
+  return { file, realFile, realRef: realBase, exists: true, size: lstat.size };
+}
+
+export function resolveSectionPath(ref, section) {
+  return resolvePlainPath(path.join(ref, section + '.md'), ref, '小节 ' + section);
 }
 
 /**
@@ -343,16 +369,15 @@ export const OPEN_NOFOLLOW_SUPPORTED = NOFOLLOW_FLAG !== 0 && process.platform !
 const OPEN_FLAGS = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
 
 /**
- * 读取小节正文，内存里最多只有 maxBytes + 1 字节。
- *
- * 步骤：lstat（拒符号链接/非普通文件）→ realpath 边界 → O_NOFOLLOW 打开 →
- * fstat 判大小 → 最多读 maxBytes + 1 → fstat 复检（大小变了就报 content_changed）→ 关闭。
- * 缓冲区一次按 maxBytes + 1 分配，所以打开后文件长大也不会被截断。
+ * 用同一个文件描述符读普通文件：O_NOFOLLOW 打开 → fstat 读前状态 → 有界读取 → fstat 读后复检。
+ * maxBytes 为 null 时按读前大小 + 1 分配（用于 RULES.md，不额外规定新上限）；
+ * strictStability 为 true 时还要求读前/读后大小与时间戳一致，任何变化都不返回正文。
  * 文件被删/被换/权限变化都转成可读的 ToolError 或 exists:false，不抛原始异常。
  */
-export function readSectionText(ref, section, options = {}) {
-  const maxBytes = options.maxBytes ?? MAX_SECTION_BYTES;
-  const resolved = resolveSectionPath(ref, section);
+function readResolvedText(resolved, options = {}) {
+  const label = options.label ?? '文件';
+  const maxBytes = options.maxBytes === undefined ? MAX_SECTION_BYTES : options.maxBytes;
+  const strictStability = options.strictStability === true;
   if (!resolved.exists) return { exists: false, resolved };
 
   let fd = null;
@@ -362,39 +387,40 @@ export function readSectionText(ref, section, options = {}) {
     } catch (error) {
       if (error.code === 'ENOENT') return { exists: false, resolved, vanished: true };
       if (error.code === 'ELOOP' || error.code === 'EMLINK') {
-        throw new ToolError('symlink_rejected', '小节 ' + section + ' 在打开时变成了符号链接，拒绝读取');
+        throw new ToolError('symlink_rejected', label + ' 在打开时变成了符号链接，拒绝读取');
       }
-      throw new ToolError('io_error', '打开小节 ' + section + ' 失败（' + error.code + '）');
+      throw new ToolError('io_error', '打开' + label + ' 失败（' + error.code + '）');
     }
 
     let before;
     try {
       before = fs.fstatSync(fd);
     } catch (error) {
-      throw new ToolError('io_error', '读取小节 ' + section + ' 的状态失败（' + error.code + '）');
+      throw new ToolError('io_error', '读取' + label + ' 的状态失败（' + error.code + '）');
     }
-    if (!before.isFile()) throw new ToolError('not_a_file', '小节 ' + section + ' 不是普通文件，拒绝读取');
-    if (before.size > maxBytes) {
-      throw new ToolError('too_large', '小节 ' + section + ' 有 ' + before.size + ' 字节，超过上限 ' + maxBytes + '，拒绝读取；请人工拆分该文件');
+    if (!before.isFile()) throw new ToolError('not_a_file', label + ' 不是普通文件，拒绝读取');
+    if (maxBytes !== null && before.size > maxBytes) {
+      throw new ToolError('too_large', label + ' 有 ' + before.size + ' 字节，超过上限 ' + maxBytes + '，拒绝读取；请人工拆分该文件');
     }
 
-    // 缓冲区固定按上限分配（maxBytes + 1），不依赖首次 fstat 的大小：
+    // 缓冲区按上限分配（maxBytes + 1），不依赖首次 fstat 的大小：
     // 否则「fstat 之后文件变大、但变大后仍未超过上限」时，只会读到旧大小附近的数据，
     // 然后拿着不完整的正文算 hash 返回——那是静默截断，machine_append 会据此覆盖掉后半截。
-    const chunk = Buffer.allocUnsafe(maxBytes + 1);
+    const capacity = maxBytes === null ? before.size + 1 : maxBytes + 1;
+    const chunk = Buffer.allocUnsafe(capacity);
     let total = 0;
     while (total < chunk.length) {
       let n;
       try {
         n = fs.readSync(fd, chunk, total, chunk.length - total, total);
       } catch (error) {
-        throw new ToolError('io_error', '读取小节 ' + section + ' 失败（' + error.code + '）');
+        throw new ToolError('io_error', '读取' + label + ' 失败（' + error.code + '）');
       }
       if (n === 0) break; // EOF
       total += n;
     }
-    if (total > maxBytes) {
-      throw new ToolError('too_large', '小节 ' + section + ' 读取时已超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
+    if (maxBytes !== null && total > maxBytes) {
+      throw new ToolError('too_large', label + ' 读取时已超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
     }
 
     // 读完再复检：文件在读取期间长大了（或多/少读到字节），就不返回任何正文。
@@ -404,13 +430,22 @@ export function readSectionText(ref, section, options = {}) {
     try {
       after = fs.fstatSync(fd);
     } catch (error) {
-      throw new ToolError('io_error', '读取小节 ' + section + ' 后复核文件状态失败（' + error.code + '），本次不返回正文');
+      throw new ToolError('io_error', '读取' + label + ' 后复核文件状态失败（' + error.code + '），本次不返回正文');
     }
-    if (after.size > maxBytes) {
-      throw new ToolError('too_large', '小节 ' + section + ' 在读取过程中超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
+    if (maxBytes !== null && after.size > maxBytes) {
+      throw new ToolError('too_large', label + ' 在读取过程中超过上限 ' + maxBytes + ' 字节，拒绝返回；请人工拆分该文件');
     }
-    if (after.size !== total) {
-      throw new ToolError('content_changed', '小节 ' + section + ' 在读取过程中被改写（读到 ' + total + ' 字节，文件现在是 ' + after.size + ' 字节），本次不返回正文；请重试');
+    const changedDuringRead = after.size !== total
+      || (strictStability && (
+        before.size !== total
+        || before.size !== after.size
+        || before.mtimeMs !== after.mtimeMs
+        || before.ctimeMs !== after.ctimeMs
+      ));
+    if (changedDuringRead) {
+      const parts = ['读到 ' + total + ' 字节', '文件现在是 ' + after.size + ' 字节'];
+      if (strictStability && before.size !== after.size) parts.unshift('读取前是 ' + before.size + ' 字节');
+      throw new ToolError('content_changed', label + ' 在读取过程中被改写（' + parts.join('，') + '），本次不返回正文；请重试');
     }
 
     const data = chunk.subarray(0, total);
@@ -425,6 +460,21 @@ export function readSectionText(ref, section, options = {}) {
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   }
+}
+
+/**
+ * 读取小节正文，内存里最多只有 maxBytes + 1 字节。
+ * 边界与竞态处理见 readResolvedText：lstat 拒符号链接/非普通文件 → realpath 边界 →
+ * O_NOFOLLOW 打开 → fstat 判大小 → 最多读 maxBytes + 1 → fstat 复检。
+ */
+export function readSectionText(ref, section, options = {}) {
+  const resolved = resolveSectionPath(ref, section);
+  if (!resolved.exists) return { exists: false, resolved };
+  return readResolvedText(resolved, {
+    label: '小节 ' + section,
+    maxBytes: options.maxBytes ?? MAX_SECTION_BYTES,
+    strictStability: false,
+  });
 }
 
 /* ---------------------------------------------------------------- 锁 */
@@ -674,7 +724,7 @@ function metaOf(section, text, stat, ctx) {
 
 export function toolRules(args, ctx) {
   const r = readRules(ctx.config);
-  if (!r.ok) throw new ToolError('rules_unavailable', r.error);
+  if (!r.ok) throw new ToolError('rules_unavailable', r.error, { reason: r.code });
   return { text: r.text, bytes: r.bytes, modified: r.modified };
 }
 
@@ -1069,9 +1119,9 @@ const INSTRUCTIONS = [
   '这台机器的说明（机型、目录约定、运行时版本、端口、网络链路、踩过的坑、项目清单）。',
   '用法：',
   '1. 机器相关的问题（路径、版本、端口、能不能用）先查这里，不要凭常识猜。',
-  '2. 有明确关键词时先用 machine_search，命中后再决定要不要读整节。',
-  '3. 需要完整上下文（表格、整段约定）时用 machine_get。',
-  '4. 不确定数据是否完整时先 machine_sections，看 missing / stale / unverified。',
+  '2. 先用 machine_sections 看各小节是否缺失、过期或未复核，再决定查哪一节。',
+  '3. 有明确关键词时用 machine_search，命中后再决定要不要读整节。',
+  '4. 需要完整上下文（表格、整段约定）时用 machine_get。',
   '5. 写入时必须明确 kind：measured（自己跑命令看到的）、user_reported（用户说的）、documented（官方文档）。',
   '6. source 写可追溯来源：命令与读数、用户明确确认、文档名；不要写「互联网」「AI 判断」「未知」。',
   '7. 搜索结果命中不等于事实仍然有效；stale / unverified 的内容不能直接当现状用，关键配置要重新实测。',
@@ -1080,10 +1130,18 @@ const INSTRUCTIONS = [
   '10. 不记录密码、API Key、Token 等凭证；不覆盖、不删除已有事实，只追加。',
 ].join('\n');
 
-/** initialize 下发的 instructions = 全局规则（RULES.md，有的话放最前）+ 本服务用法。 */
+function rulesUnavailableInstructions(rules) {
+  return [
+    '【警告】全局规则（RULES.md）未能加载：' + rules.error + '（' + rules.code + '）。',
+    '在通过 machine_rules 成功读到全局规则正文之前，不要宣称已经收到、已经遵守或已经注入全局规则；本段不是规则正文。',
+    '请按需要调用 machine_rules 重试；若仍失败，向用户如实报告全局规则未能加载。',
+  ].join('\n');
+}
+
+/** initialize 下发的 instructions = 全局规则（RULES.md，有的话放最前）+ 本服务用法；缺规则时显式警告。 */
 export function instructionsWithRules(config) {
   const rules = readRules(config);
-  if (!rules.ok) return INSTRUCTIONS;
+  if (!rules.ok) return rulesUnavailableInstructions(rules) + '\n\n---\n\n' + INSTRUCTIONS;
   return rules.text + '\n\n---\n\n' + INSTRUCTIONS;
 }
 
@@ -1096,10 +1154,17 @@ function textAndStructured(value) {
 
 /**
  * 工具返回给调用方的唯一出口：文本与结构化内容都过一遍脱敏。
- * 抛出的异常一律换成不含路径的短句。
+ * 抛出的异常一律换成不含路径的短句；带 ToolError 的失败额外给出结构化 error 便于机器识别。
  */
-function errorResult(message, ctx) {
-  return { content: [{ type: 'text', text: 'ERROR ' + scrub(message, ctx.config) }], isError: true };
+function errorResult(message, ctx, errorInfo = null) {
+  const clean = scrub(message, ctx.config);
+  const result = { content: [{ type: 'text', text: 'ERROR ' + clean }], isError: true };
+  if (errorInfo && errorInfo.code) {
+    const error = { code: errorInfo.code, message: clean };
+    if (errorInfo.reason) error.reason = errorInfo.reason;
+    result.structuredContent = { error };
+  }
+  return result;
 }
 
 function sanitizeResult(result, ctx) {
@@ -1182,7 +1247,10 @@ export async function handleMessage(msg, ctx) {
         const message = error && error.message ? error.message : String(error);
         // 参数校验类错误是调用方的日常反馈，只记一行；其余异常打堆栈，方便排查
         if (!(error instanceof ToolError)) log('工具 ' + tool.name + ' 失败：' + message);
-        return { result: sanitizeResult(errorResult(message, ctx), ctx) };
+        const errorInfo = error instanceof ToolError
+          ? { code: error.code, ...(error.details && error.details.reason ? { reason: error.details.reason } : {}) }
+          : null;
+        return { result: sanitizeResult(errorResult(message, ctx, errorInfo), ctx) };
       }
     }
     case 'resources/list':
