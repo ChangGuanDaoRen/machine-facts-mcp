@@ -32,12 +32,19 @@
 
 ## 全局规则 RULES.md
 
-服务目录里的 `RULES.md` 是跨 agent 的全局规则正文（人直接改）。服务在两处注入它：
+`RULES.md` 是跨 agent 的全局规则正文（人直接改）。实际读取位置固定为 **`<MACHINE_ROOT>/RULES.md`**：
 
-- `initialize` 的 `instructions` = **RULES.md 正文 + 分隔线 + 本服务用法**（每次连接时现读磁盘；文件缺失时回退为用法原文）；
-- `machine_rules` 工具现读磁盘返回 `{ text, bytes, modified }`，改完文件下一次调用立即生效。
+- 不设 `MACHINE_ROOT` 时，`MACHINE_ROOT` 就是 `server.mjs` 所在目录，默认读仓库根目录的 `RULES.md`；
+- 设了 `MACHINE_ROOT`（例如指到独立的数据仓库）时，只读该目录下的 `RULES.md`；仓库自带的 `RULES.md` 不会自动生效，要让它生效就把文件放到数据目录根下；
+- 不提供单独的 `MACHINE_RULES_FILE` 环境变量：规则与数据共用根目录，避免出现「数据目录换了、规则还读旧路径」的分叉；需要不同规则就换根目录里的文件。
 
-`MACHINE_ROOT` 改了，`RULES.md` 也跟着从新根目录读。文件为空或不存在时 `machine_rules` 报 `rules_unavailable`，错误信息不带路径。
+读取安全性：`RULES.md` 必须是普通文件；符号链接（含 Windows junction）一律拒绝，读取用同一个文件描述符做前后 `fstat`，读取期间被改写就返回 `content_changed`，不返回可能不完整的正文；错误文本不带绝对路径。文件缺失（`not_found`）、为空（`rules_empty`）、不可读（`unreadable`）等分类会保留在读取结果和 `machine_rules` 的结构化错误里。
+
+### 三种「下发规则」方式的区别
+
+1. **初始化注入（`initialize` 的 `instructions`）**：客户端连接并调用 `initialize` 时，服务现读一次磁盘，返回「RULES.md 正文 + 分隔线 + 本服务用法」。如果文件缺失、为空、不可读或被拒绝，不会伪装成功：`instructions` 会明确写出全局规则未能加载，并提示在成功读到规则前不要宣称已经收到全局规则；服务照常初始化。注意这是**握手时的一次性快照**，客户端不使用返回值就等于没收到。
+2. **工具现读（`machine_rules`）**：每次调用现读磁盘，返回 `{ text, bytes, modified }`；改完文件下一次调用立即生效，不用重启服务。文件缺失或不可读时返回 `isError: true`，`structuredContent.error.code` 为 `rules_unavailable`，并带具体 `reason`（`not_found` / `rules_empty` / `unreadable` / `symlink_rejected` / `not_a_file` / `content_changed` 等）。
+3. **宿主每轮注入**：MCP 服务端无法强制 Agent Host 在每次模型请求前调用 `machine_rules`。要每轮拿到最新规则，必须由宿主自己在组系统提示词前调用 `machine_rules` 并把返回正文追加进去；只把 `initialize.instructions` 缓存下来属于「连接时快照」，不是每轮现读。本服务只保证前两项，不宣称具备跨 Host 的强制注入能力。
 
 ## 安装与运行
 
@@ -110,7 +117,7 @@ MACHINE_ROOT=/你的/数据目录 node doctor.mjs
 }
 ```
 
-为什么是 `direct`：只有 5 个工具、调用频繁，`direct` 直接把工具声明给模型，一问就能调；
+为什么是 `direct`：只有 6 个工具、调用频繁，`direct` 直接把工具声明给模型，一问就能调；
 `codemode` 适合工具很多、要先筛再调的；`deferred` 要先搜一次才看得见工具，本项目用不上。
 
 检查：命令行 `pi mcp list`（状态、工具数、错误），交互界面 `/mcp`（看状态、重连、改 exposure）。
@@ -176,7 +183,7 @@ MACHINE_ROOT=/你的/数据目录 node doctor.mjs
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `MACHINE_ROOT` | 本文件所在目录 | 数据根目录，小节文件在其下的 `references/` |
+| `MACHINE_ROOT` | 本文件所在目录 | 数据根目录，小节文件在其下的 `references/`，全局规则读其下的 `RULES.md` |
 | `MACHINE_SECTIONS` | `core,tools,network,pitfalls,accounts,mcp,projects` | 小节列表；只允许小写字母开头，可含数字、`-`、`_`；非法值启动即报错 |
 | `MACHINE_STALE_DAYS` | `30` | 复核日期超过多少天算过期，1–3650 |
 | `MACHINE_LOCK_TIMEOUT_MS` | `5000` | 等锁超时（50–600000 ms），超时报 `lock_timeout`，不会绕过锁写入 |
@@ -240,8 +247,8 @@ doctor 走的是同一套读取函数，不存在「stat 之后文件突然变�
 
 ## 符号链接与访问边界
 
-- 读和写都先 `lstat`：小节文件是符号链接（Windows 上 junction 也算）就**一律拒绝**，不跟随。
-- 再做 `realpath` 兜一层：真实路径必须落在 `references/` 的真实路径之内，否则拒绝。
+- 读和写都先 `lstat`：小节文件与 `RULES.md` 是符号链接（Windows 上 junction 也算）就**一律拒绝**，不跟随。
+- 再做 `realpath` 兜一层：小节文件的真实路径必须落在 `references/` 的真实路径之内，`RULES.md` 必须落在 `MACHINE_ROOT` 的真实路径之内且是普通文件，否则拒绝。
 - 拒绝而不是「假装隔离」：服务只认普通文件，符号链接换了人也能看出来。
 - 小节名只能是 `[a-z][a-z0-9_-]*`，不能带路径分隔符，所以没法用小节名绕出去。
 - 打开时还会带 `O_NOFOLLOW`：Linux/macOS 上符号链接会在 `open` 阶段直接失败（`ELOOP`）；
@@ -264,6 +271,7 @@ doctor 走的是同一套读取函数，不存在「stat 之后文件突然变�
 - 文件被换成目录或链接 → 报「不是普通文件」/「符号链接」，不崩。
 - 非 UTF-8 字节、BOM、CRLF/LF 混合 → 能读，不抛异常。
 - 权限变化 → 报 `io_error`，服务继续跑。
+- `RULES.md` 复用同一套 fd 读取与前后 `fstat` 复检：读前/读后大小或时间戳不一致时报 `content_changed`，不返回正文。
 - **检测不到的情况**：等长的原地改写（改完大小不变），以及读完到返回之间的改动。
   这类仍属于「手工编辑与 MCP 写入」的已知边界，靠 `expected_hash` 在写入侧兜，不是读取能解决的。
 
@@ -356,6 +364,7 @@ git init && git add references && git commit # 或单独一个数据仓库
   但只在 Windows 上实跑过，Linux / macOS 未验证。
 - 锁目录在 `references/` 里，所以**数据目录必须可写**；只读挂载时只能读，写会报 `lock_failed`。
 - `expected_hash` 只能发现「校验那一刻已经发生」的改动，不阻止之后发生的编辑，也不是编辑器锁。
+- MCP 服务端只能在 `initialize` 返回 `instructions`、在调用 `machine_rules` 时现读；不能强制客户端每轮调用或把正文注入系统提示词，每轮注入是宿主责任。
 - stdio 是逐行读的：超长消息会被 `readline` 先缓冲整行再被我们拒绝（不会进 `JSON.parse`），
   所以上限保护的是解析与服务生命周期，不是进程内存；需要硬性内存上限就在客户端侧截断。
 - 不防御本机上有文件系统写权限的恶意进程：它能直接改数据文件、删锁目录，服务只保证自己不误删、不误覆盖。
@@ -366,7 +375,7 @@ git init && git add references && git commit # 或单独一个数据仓库
 server.mjs            服务本体（零依赖，可直接运行）
 doctor.mjs            只读体检
 smoke.mjs             一条命令走主路径的自检
-RULES.md              全局规则正文（initialize 的 instructions 与 machine_rules 都读它）
+RULES.md              全局规则正文（默认从 <MACHINE_ROOT>/RULES.md 读取；initialize.instructions 与 machine_rules 都读它）
 tests/                node:test：facts / server / concurrency / lock / protocol / guards / doctor
 references/README.md  数据格式说明（真正的数据文件被 .gitignore 排除）
 ```
