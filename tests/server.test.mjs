@@ -23,22 +23,22 @@ test('握手：协议版本协商、服务标识、instructions 用换行分隔'
   const res = (await srv.request('initialize', { protocolVersion: '2025-06-18' })).result;
   assert.equal(res.protocolVersion, '2025-06-18');
   assert.equal(res.serverInfo.name, 'machine-facts');
-  assert.equal(res.serverInfo.version, '1.3.2');
+  assert.equal(res.serverInfo.version, '1.3.3');
   assert.ok(res.instructions.includes('\n'));
   assert.ok(res.instructions.includes('machine_search'));
 });
 
-test('tools/list：五个工具、注解、outputSchema', async (t) => {
+test('tools/list：六个工具、注解、outputSchema', async (t) => {
   const { srv } = setup(t);
   const tools = (await srv.request('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map((x) => x.name).sort(), ['machine_append', 'machine_get', 'machine_init', 'machine_search', 'machine_sections']);
+  assert.deepEqual(tools.map((x) => x.name).sort(), ['machine_append', 'machine_get', 'machine_init', 'machine_rules', 'machine_search', 'machine_sections']);
   for (const tool of tools) {
     assert.equal(tool.outputSchema.type, 'object');
     assert.equal(typeof tool.annotations.readOnlyHint, 'boolean');
   }
   const readOnly = Object.fromEntries(tools.map((x) => [x.name, x.annotations.readOnlyHint]));
   assert.deepEqual(readOnly, {
-    machine_sections: true, machine_get: true, machine_search: true, machine_append: false, machine_init: false,
+    machine_sections: true, machine_get: true, machine_search: true, machine_append: false, machine_init: false, machine_rules: true,
   });
 });
 
@@ -233,7 +233,7 @@ test('JSON-RPC：坏 JSON、null、缺 method、未知方法', async (t) => {
   assert.equal((await lineAt(srv, before)).error.code, -32601);
 
   const noParams = await srv.request('tools/list');
-  assert.equal(noParams.result.tools.length, 5, '缺 params 时 tools/list 应正常');
+  assert.equal(noParams.result.tools.length, 6, '缺 params 时 tools/list 应正常');
 });
 
 test('未知工具与非法 arguments 返回 isError / -32602', async (t) => {

@@ -84,12 +84,31 @@ try {
   check('instructions 用换行分隔且提到 kind', init.instructions.includes('\n') && init.instructions.includes('kind'));
 
   const tools = (await request('tools/list', {})).result.tools;
-  check('五个工具都在', tools.length === 5, tools.map((t) => t.name).join(', '));
+  check('六个工具都在', tools.length === 6 && tools.some((t) => t.name === 'machine_rules'),
+    tools.map((t) => t.name).join(', '));
+  // 没有 RULES.md 时 instructions 回退成本服务用法，不报错
+  check('无 RULES.md 时 instructions 仍是用法原文', !init.instructions.includes('全局规则测试'));
   check('工具带注解', tools.every((t) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean'));
   check('工具带 outputSchema', tools.every((t) => t.outputSchema && t.outputSchema.type === 'object'));
   const append = tools.find((t) => t.name === 'machine_append');
   check('append 非幂等', append.annotations.idempotentHint === false);
   check('append 的 kind 必填', append.inputSchema.required.includes('kind'));
+
+  // RULES.md：现读磁盘 → machine_rules 工具；并随 initialize 的 instructions 下发
+  const RULES_TEXT = '# 全局规则测试\n- 冒烟测试用的一行规则';
+  fs.writeFileSync(path.join(root, 'RULES.md'), RULES_TEXT, 'utf8');
+  const rulesRes = asJson(await callTool('machine_rules', {}));
+  check('machine_rules 返回 RULES.md 正文', rulesRes.text === RULES_TEXT && rulesRes.bytes === Buffer.byteLength(RULES_TEXT),
+    'bytes=' + rulesRes.bytes);
+  const init2 = (await request('initialize', { protocolVersion: '2025-11-25' })).result;
+  check('initialize 的 instructions 带上 RULES.md', init2.instructions.startsWith(RULES_TEXT)
+    && init2.instructions.includes('kind'));
+  fs.writeFileSync(path.join(root, 'RULES.md'), RULES_TEXT + '\n- 改完立即生效', 'utf8');
+  const rulesRes2 = asJson(await callTool('machine_rules', {}));
+  check('改 RULES.md 立即生效（现读磁盘）', rulesRes2.text.includes('改完立即生效'));
+  fs.rmSync(path.join(root, 'RULES.md'));
+  const rulesGone = await callTool('machine_rules', {});
+  check('RULES.md 缺失时报错不泄露路径', rulesGone.isError === true && rulesGone.content[0].text.includes('不存在'));
 
   const empty = asJson(await callTool('machine_sections', {}));
   check('空目录时全部标记 missing', empty.missing.length === empty.sections.length);

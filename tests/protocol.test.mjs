@@ -165,5 +165,5 @@ test('stdio：单条消息超上限被拒绝，不进 JSON.parse，服务不退�
   assert.deepEqual(ok.result, {});
   // 正常大小的消息照旧
   const tools = await srv.request('tools/list', {});
-  assert.equal(tools.result.tools.length, 5);
+  assert.equal(tools.result.tools.length, 6);
 });

@@ -7,3 +7,6 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本地部署说明（含本机路径）
+README.local.md

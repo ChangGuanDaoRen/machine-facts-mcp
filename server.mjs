@@ -26,7 +26,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 export const SERVER_NAME = 'machine-facts';
-export const SERVER_VERSION = '1.3.2';
+export const SERVER_VERSION = '1.3.3';
 export const DEFAULT_SECTIONS = ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects'];
 export const DEFAULT_STALE_DAYS = 30;
 export const KINDS = ['measured', 'user_reported', 'documented'];
@@ -103,10 +103,32 @@ export function resolveConfig(env = process.env) {
   return {
     root,
     ref: path.join(root, 'references'),
+    rulesFile: path.join(root, 'RULES.md'),
     sections: sectionsRaw === '' ? DEFAULT_SECTIONS.slice() : parseSectionList(sectionsRaw),
     staleDays: parseStaleDays(env.MACHINE_STALE_DAYS),
     lockTimeoutMs: parseMs(env.MACHINE_LOCK_TIMEOUT_MS, DEFAULT_LOCK_TIMEOUT_MS, 'MACHINE_LOCK_TIMEOUT_MS'),
   };
+}
+
+/**
+ * 读全局规则 RULES.md（每次现读：人改完文件，下一次 initialize / machine_rules 就拿到新内容）。
+ * 返回 { ok, text, bytes, modified } 或 { ok:false, error }；错误文本不带绝对路径。
+ */
+export function readRules(config) {
+  if (!config || !config.rulesFile) return { ok: false, error: 'RULES.md 未配置' };
+  try {
+    const text = fs.readFileSync(config.rulesFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (text === '') return { ok: false, error: 'RULES.md 是空的' };
+    const stat = fs.statSync(config.rulesFile);
+    const m = new Date(stat.mtimeMs);
+    const two = (n) => String(n).padStart(2, '0');
+    const modified = `${m.getFullYear()}-${two(m.getMonth() + 1)}-${two(m.getDate())} `
+      + `${two(m.getHours())}:${two(m.getMinutes())}:${two(m.getSeconds())}`;
+    return { ok: true, text, bytes: Buffer.byteLength(text, 'utf8'), modified };
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { ok: false, error: 'RULES.md 不存在' };
+    return { ok: false, error: 'RULES.md 不可读' };
+  }
 }
 
 /* ------------------------------------------------------------------ 日期 */
@@ -650,6 +672,12 @@ function metaOf(section, text, stat, ctx) {
   };
 }
 
+export function toolRules(args, ctx) {
+  const r = readRules(ctx.config);
+  if (!r.ok) throw new ToolError('rules_unavailable', r.error);
+  return { text: r.text, bytes: r.bytes, modified: r.modified };
+}
+
 export function toolSections(args, ctx) {
   const sections = [];
   for (const section of ctx.config.sections) {
@@ -869,6 +897,23 @@ function sectionSummarySchema() {
 export function buildTools(ctx) {
   return [
     {
+      name: 'machine_rules',
+      description: '全局规则（RULES.md 正文，跨 agent 通用）：每次任务开始先读它并按它办事。'
+        + '每次调用现读磁盘，人工改完 RULES.md 立即生效，不用重启服务。'
+        + '同一份正文也会随 initialize 的 instructions 下发。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string' },
+          bytes: { type: 'integer' },
+          modified: { type: 'string' },
+        },
+      },
+      annotations: readOnlyAnnotations,
+      run: toolRules,
+    },
+    {
       name: 'machine_sections',
       description: '列出各小节（' + ctx.config.sections.join('/') + '）的状态：标题、字节数、行数、复核日期、最后修改时间、距今天数、是否过期/未复核/缺失/不可读。引用任何小节前先看这里的状态。',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -1035,6 +1080,13 @@ const INSTRUCTIONS = [
   '10. 不记录密码、API Key、Token 等凭证；不覆盖、不删除已有事实，只追加。',
 ].join('\n');
 
+/** initialize 下发的 instructions = 全局规则（RULES.md，有的话放最前）+ 本服务用法。 */
+export function instructionsWithRules(config) {
+  const rules = readRules(config);
+  if (!rules.ok) return INSTRUCTIONS;
+  return rules.text + '\n\n---\n\n' + INSTRUCTIONS;
+}
+
 function textAndStructured(value) {
   return {
     content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 1) }],
@@ -1095,7 +1147,7 @@ export async function handleMessage(msg, ctx) {
           protocolVersion: SUPPORTED.includes(want) ? want : LATEST_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-          instructions: INSTRUCTIONS,
+          instructions: instructionsWithRules(ctx.config),
         },
       };
     }

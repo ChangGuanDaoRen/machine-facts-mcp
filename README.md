@@ -11,12 +11,13 @@
 给 agent 用的「本机说明」通常是几份笔记：机型与目录、运行时版本、端口、网络链路、踩过的坑、项目清单。
 放在仓库里人看着舒服，但 agent 每次都要整份读，既费上下文又容易读旧。
 
-这个服务把同样的 markdown 文件包装成五个工具。数据是唯一事实源，工具只是读写入口。
+这个服务把同样的 markdown 文件包装成六个工具。数据是唯一事实源，工具只是读写入口。
 
 ## 工具清单
 
 | 工具 | 作用 | 只读 | 幂等 |
 |---|---|---|---|
+| `machine_rules` | 读全局规则 `RULES.md` 正文（每次现读磁盘；文件缺失或为空时报 `rules_unavailable`，不带路径） | 是 | 是 |
 | `machine_sections` | 列各小节状态：标题、字节数、行数、复核日期、距今天数、是否过期/未复核/缺失/不可读 | 是 | 是 |
 | `machine_get` | 读一整节（含正文与内容 hash；单节超上限直接报错，不截断） | 是 | 是 |
 | `machine_search` | 全文搜关键词，返回小节、行号、命中行与上下文 | 是 | 是 |
@@ -28,6 +29,15 @@
 - `machine_init` 是幂等的：已存在的文件一律跳过。
 - 追加只写一行，且**不会刷新整节的复核日期**。
 - 只有 `machine_append` 会改文件；`machine_init` 只创建缺失文件，已有文件一律跳过。
+
+## 全局规则 RULES.md
+
+服务目录里的 `RULES.md` 是跨 agent 的全局规则正文（人直接改）。服务在两处注入它：
+
+- `initialize` 的 `instructions` = **RULES.md 正文 + 分隔线 + 本服务用法**（每次连接时现读磁盘；文件缺失时回退为用法原文）；
+- `machine_rules` 工具现读磁盘返回 `{ text, bytes, modified }`，改完文件下一次调用立即生效。
+
+`MACHINE_ROOT` 改了，`RULES.md` 也跟着从新根目录读。文件为空或不存在时 `machine_rules` 报 `rules_unavailable`，错误信息不带路径。
 
 ## 安装与运行
 
@@ -356,6 +366,7 @@ git init && git add references && git commit # 或单独一个数据仓库
 server.mjs            服务本体（零依赖，可直接运行）
 doctor.mjs            只读体检
 smoke.mjs             一条命令走主路径的自检
+RULES.md              全局规则正文（initialize 的 instructions 与 machine_rules 都读它）
 tests/                node:test：facts / server / concurrency / lock / protocol / guards / doctor
 references/README.md  数据格式说明（真正的数据文件被 .gitignore 排除）
 ```
