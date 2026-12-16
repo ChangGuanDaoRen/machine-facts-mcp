@@ -14,7 +14,7 @@
 //   MACHINE_STALE_DAYS  复核日期超过多少天算过期，默认 30
 //   MACHINE_LOCK_TIMEOUT_MS  等锁的超时，默认 5000
 //
-// 运行：node server.mjs（零依赖，Node >= 18）
+// 运行：node server.mjs（零依赖，Node >= 22）
 
 import readline from 'node:readline';
 import fs from 'node:fs';
