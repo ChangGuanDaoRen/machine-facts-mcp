@@ -108,10 +108,11 @@ test('持有者被强杀后：残留锁保留，新进程不抢占，只能人�
   fs.writeFileSync(file, '# core — 强杀测试（复核：2026-01-01）\n', 'utf8');
   const before = fs.readFileSync(file, 'utf8');
 
-  // 一个持有锁然后挂死的进程
+  // 一个持有锁然后挂死的进程：fn 必须保留一个活动定时器，否则顶层 await 未决时
+  // Node 会以 unsettled top-level await 直接退出（Linux 上尤其容易在父进程轮询到之前就退出）。
   const holder = spawn(process.execPath, ['--input-type=module', '-e', `
     import { withSectionLock } from ${JSON.stringify(SERVER_URL)};
-    await withSectionLock(${JSON.stringify(ref)}, 'core', () => new Promise(() => {}), { timeoutMs: 1000 });
+    await withSectionLock(${JSON.stringify(ref)}, 'core', () => new Promise((resolve) => setTimeout(resolve, 60000)), { timeoutMs: 1000 });
   `], { stdio: ['ignore', 'ignore', 'ignore'] });
   const lock = lockPathOf(ref, 'core');
   const started = Date.now();
@@ -122,8 +123,11 @@ test('持有者被强杀后：残留锁保留，新进程不抢占，只能人�
   const owner = readLockOwner(lock);
   assert.equal(owner.pid, holder.pid);
 
-  holder.kill('SIGKILL'); // Windows 上等价于 TerminateProcess
-  await new Promise((r) => holder.once('exit', r));
+  await new Promise((resolve) => {
+    if (holder.exitCode !== null || holder.signalCode !== null) { resolve(); return; }
+    holder.once('exit', resolve);
+    holder.kill('SIGKILL'); // Windows 上等价于 TerminateProcess
+  });
 
   // 1) 残留锁还在，且状态是 stale（pid 已不存在）
   const info = inspectLock(lock);
