@@ -9,7 +9,7 @@
 //   · 协议：MCP / JSON-RPC 2.0 over stdio，stdin 一行一条，stdout 一行一条。
 //
 // 环境变量
-//   MACHINE_ROOT        数据根目录，默认本文件所在目录（其下 references/ 与 RULES.md）
+//   MACHINE_ROOT        数据根目录，默认本文件所在目录（其下 references/）
 //   MACHINE_SECTIONS    小节列表，逗号分隔；默认 core,tools,network,pitfalls,accounts,mcp,projects
 //   MACHINE_STALE_DAYS  复核日期超过多少天算过期，默认 30
 //   MACHINE_LOCK_TIMEOUT_MS  等锁的超时，默认 5000
@@ -26,7 +26,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 export const SERVER_NAME = 'machine-facts';
-export const SERVER_VERSION = '1.3.3';
+export const SERVER_VERSION = '2.0.0';
 export const DEFAULT_SECTIONS = ['core', 'tools', 'network', 'pitfalls', 'accounts', 'mcp', 'projects'];
 export const DEFAULT_STALE_DAYS = 30;
 export const KINDS = ['measured', 'user_reported', 'documented'];
@@ -103,7 +103,6 @@ export function resolveConfig(env = process.env) {
   return {
     root,
     ref: path.join(root, 'references'),
-    rulesFile: path.join(root, 'RULES.md'),
     sections: sectionsRaw === '' ? DEFAULT_SECTIONS.slice() : parseSectionList(sectionsRaw),
     staleDays: parseStaleDays(env.MACHINE_STALE_DAYS),
     lockTimeoutMs: parseMs(env.MACHINE_LOCK_TIMEOUT_MS, DEFAULT_LOCK_TIMEOUT_MS, 'MACHINE_LOCK_TIMEOUT_MS'),
@@ -115,41 +114,6 @@ function formatModifiedTime(ms) {
   const two = (n) => String(n).padStart(2, '0');
   return `${m.getFullYear()}-${two(m.getMonth() + 1)}-${two(m.getDate())} `
     + `${two(m.getHours())}:${two(m.getMinutes())}:${two(m.getSeconds())}`;
-}
-
-function rulesFailure(code, error) {
-  return { ok: false, code, error };
-}
-
-function rulesFailureFromToolError(error) {
-  if (error.code === 'io_error') {
-    const reason = /（([A-Z0-9_]+)）/.exec(error.message);
-    return rulesFailure('unreadable', 'RULES.md 不可读' + (reason ? '（' + reason[1] + '）' : ''));
-  }
-  return rulesFailure(error.code || 'unreadable', error.message);
-}
-
-/**
- * 读全局规则 RULES.md（每次现读：人改完文件，下一次 initialize / machine_rules 就拿到新内容）。
- * 与 machine 小节文件走同一套边界：lstat 拒符号链接/junction、只认普通文件、realpath 边界；
- * 打开后用同一个 fd 做前后 fstat，读取期间文件发生变化就不返回正文。
- * 返回 { ok:true, text, bytes, modified } 或 { ok:false, code, error }；错误文本不带绝对路径。
- */
-export function readRules(config) {
-  if (!config || !config.rulesFile) return rulesFailure('not_configured', 'RULES.md 未配置');
-  try {
-    const boundary = config.root || path.dirname(config.rulesFile);
-    const resolved = resolvePlainPath(config.rulesFile, boundary, 'RULES.md');
-    if (!resolved.exists) return rulesFailure('not_found', 'RULES.md 不存在');
-    const read = readResolvedText(resolved, { label: 'RULES.md', maxBytes: null, strictStability: true });
-    if (!read.exists) return rulesFailure('not_found', 'RULES.md 不存在');
-    const text = read.text.replace(/^\uFEFF/, '').trim();
-    if (text === '') return rulesFailure('rules_empty', 'RULES.md 是空的');
-    return { ok: true, text, bytes: Buffer.byteLength(text, 'utf8'), modified: formatModifiedTime(read.stat.mtimeMs) };
-  } catch (error) {
-    if (error instanceof ToolError) return rulesFailureFromToolError(error);
-    return rulesFailure('unreadable', 'RULES.md 不可读');
-  }
 }
 
 /* ------------------------------------------------------------------ 日期 */
@@ -325,7 +289,7 @@ function isInside(child, parent) {
 /**
  * 普通文件的真实路径，并确认它没有指到边界目录之外。
  * 不存在返回 exists:false；是符号链接（含 junction）一律拒绝——服务只认普通文件。
- * 小节文件与 RULES.md 共用这一套边界检查。
+ * 小节文件使用这一套边界检查。
  */
 function resolvePlainPath(file, boundaryDir, label) {
   let lstat;
@@ -370,14 +334,12 @@ const OPEN_FLAGS = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
 
 /**
  * 用同一个文件描述符读普通文件：O_NOFOLLOW 打开 → fstat 读前状态 → 有界读取 → fstat 读后复检。
- * maxBytes 为 null 时按读前大小 + 1 分配（用于 RULES.md，不额外规定新上限）；
- * strictStability 为 true 时还要求读前/读后大小与时间戳一致，任何变化都不返回正文。
  * 文件被删/被换/权限变化都转成可读的 ToolError 或 exists:false，不抛原始异常。
  */
 function readResolvedText(resolved, options = {}) {
   const label = options.label ?? '文件';
   const maxBytes = options.maxBytes === undefined ? MAX_SECTION_BYTES : options.maxBytes;
-  const strictStability = options.strictStability === true;
+  const strictStability = false;
   if (!resolved.exists) return { exists: false, resolved };
 
   let fd = null;
@@ -722,12 +684,6 @@ function metaOf(section, text, stat, ctx) {
   };
 }
 
-export function toolRules(args, ctx) {
-  const r = readRules(ctx.config);
-  if (!r.ok) throw new ToolError('rules_unavailable', r.error, { reason: r.code });
-  return { text: r.text, bytes: r.bytes, modified: r.modified };
-}
-
 export function toolSections(args, ctx) {
   const sections = [];
   for (const section of ctx.config.sections) {
@@ -947,23 +903,6 @@ function sectionSummarySchema() {
 export function buildTools(ctx) {
   return [
     {
-      name: 'machine_rules',
-      description: '全局规则（RULES.md 正文，跨 agent 通用）：每次任务开始先读它并按它办事。'
-        + '每次调用现读磁盘，人工改完 RULES.md 立即生效，不用重启服务。'
-        + '同一份正文也会随 initialize 的 instructions 下发。',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      outputSchema: {
-        type: 'object',
-        properties: {
-          text: { type: 'string' },
-          bytes: { type: 'integer' },
-          modified: { type: 'string' },
-        },
-      },
-      annotations: readOnlyAnnotations,
-      run: toolRules,
-    },
-    {
       name: 'machine_sections',
       description: '列出各小节（' + ctx.config.sections.join('/') + '）的状态：标题、字节数、行数、复核日期、最后修改时间、距今天数、是否过期/未复核/缺失/不可读。引用任何小节前先看这里的状态。',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -1115,35 +1054,16 @@ export function buildTools(ctx) {
 
 /* ------------------------------------------------------------ MCP 协议层 */
 
-const INSTRUCTIONS = [
-  '这台机器的说明（机型、目录约定、运行时版本、端口、网络链路、踩过的坑、项目清单）。',
-  '用法：',
-  '1. 机器相关的问题（路径、版本、端口、能不能用）先查这里，不要凭常识猜。',
-  '2. 先用 machine_sections 看各小节是否缺失、过期或未复核，再决定查哪一节。',
-  '3. 有明确关键词时用 machine_search，命中后再决定要不要读整节。',
-  '4. 需要完整上下文（表格、整段约定）时用 machine_get。',
-  '5. 写入时必须明确 kind：measured（自己跑命令看到的）、user_reported（用户说的）、documented（官方文档）。',
-  '6. source 写可追溯来源：命令与读数、用户明确确认、文档名；不要写「互联网」「AI 判断」「未知」。',
-  '7. 搜索结果命中不等于事实仍然有效；stale / unverified 的内容不能直接当现状用，关键配置要重新实测。',
-  '8. 同一配置可以有多条不同日期的观测：新观测不删除旧观测，也不自动刷新整节复核日期；最新一条不一定代表当前状态。',
-  '9. 追加一条记录不等于整节复核过：verified 只由人复核后修改。',
-  '10. 不记录密码、API Key、Token 等凭证；不覆盖、不删除已有事实，只追加。',
+/** 服务级自述：只说明服务身份、职责、用法与边界；全局行为规则由 Host 的 agent-rules 提供。 */
+export const INSTRUCTIONS = [
+  'machine-facts 是本机机器事实的只读查询与追加维护服务（MCP stdio）。',
+  '核心职责：维护按小节拆分的机器事实 Markdown（机型/目录约定、运行时、端口与网络、踩坑、账号名、MCP 清单、项目清单）；不负责存放或下发全局行为规则、人格、用户偏好或长期记忆，也不执行命令或修改机器配置。',
+  '工具分类：machine_sections（看各小节状态与复核/过期/缺失）、machine_get（读整节正文）、machine_search（全文关键词检索，带上下文）、machine_init（创建缺失小节，幂等、不覆盖）、machine_append（只追加一条事实，非幂等）。',
+  '使用注意：先看 machine_sections 的复核日期与 stale/unverified 状态，再决定查询；machine_search 命中只说明文本存在，不代表当前仍成立，关键路径/版本/端口/进程应重新实测。',
+  '写入注意：machine_append 必须给 kind（measured=实测、user_reported=用户提供、documented=官方文档）与可追溯 source；只追加不覆盖、不删除、不刷新整节复核日期；它不是幂等操作，失败或超时不要盲目重试；并发写入可用 expected_hash 防覆盖他人刚改的内容。',
+  '安全边界：不记录密码、API Key、Token、Cookie 等凭据；小节名与文件读取有真实路径与符号链接/junction 保护；错误不返回绝对路径；并发写入使用跨进程锁与原子替换。',
+  '不支持：全局规则下发、会话记录/搜索、长期记忆读写、文件系统工具、网络请求、浏览器/邮件/GitHub/Cloudflare 业务能力或其他任意代码执行。',
 ].join('\n');
-
-function rulesUnavailableInstructions(rules) {
-  return [
-    '【警告】全局规则（RULES.md）未能加载：' + rules.error + '（' + rules.code + '）。',
-    '在通过 machine_rules 成功读到全局规则正文之前，不要宣称已经收到、已经遵守或已经注入全局规则；本段不是规则正文。',
-    '请按需要调用 machine_rules 重试；若仍失败，向用户如实报告全局规则未能加载。',
-  ].join('\n');
-}
-
-/** initialize 下发的 instructions = 全局规则（RULES.md，有的话放最前）+ 本服务用法；缺规则时显式警告。 */
-export function instructionsWithRules(config) {
-  const rules = readRules(config);
-  if (!rules.ok) return rulesUnavailableInstructions(rules) + '\n\n---\n\n' + INSTRUCTIONS;
-  return rules.text + '\n\n---\n\n' + INSTRUCTIONS;
-}
 
 function textAndStructured(value) {
   return {
@@ -1212,7 +1132,7 @@ export async function handleMessage(msg, ctx) {
           protocolVersion: SUPPORTED.includes(want) ? want : LATEST_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-          instructions: instructionsWithRules(ctx.config),
+          instructions: INSTRUCTIONS,
         },
       };
     }
