@@ -10,5 +10,5 @@
     "smoke": "node smoke.mjs",
     "doctor": "node doctor.mjs"
   },
-  "engines": { "node": ">=18" }
+  "engines": { "node": ">=22" }
 }

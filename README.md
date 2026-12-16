@@ -48,13 +48,12 @@
 
 ## 安装与运行
 
-需要 Node.js 18 或更高版本。实测范围：
+需要 Node.js 22 或更高版本（`package.json` 的 `engines.node` 为 `>=22`）。实测与 CI 范围：
 
-- **Windows 10（19044）+ Node.js 26.13.1**：`npm test` / `npm run smoke` / `npm run doctor` 全量跑过；
-- Node.js 18 只是声明的最低版本（代码只用了 `node:fs`/`node:path`/`node:crypto`/`node:readline`/`node:test` 里的稳定 API），
-  **没有在 18 上实跑过**；
-- Linux / macOS **未实测**：`O_NOFOLLOW`、`fs.rmSync` 目录语义、`process.kill(pid, 0)` 行为都写成跨平台，
-  但没在真机上验证过，符号链接测试在无权限账户上会标 `skip`。
+- **Windows 10（19044）+ Node.js 26.13.1**：本地 `npm test` / `npm run smoke` / `npm run doctor` 全量跑过；
+- **CI（`.github/workflows/test.yml`）**：在 `ubuntu-latest` 上以 Node `22` / `24` / `26` 三个版本运行 `npm test`（零第三方依赖，不需要 lockfile）；
+- Linux / macOS 本地未实测：`O_NOFOLLOW`、`fs.rmSync` 目录语义、`process.kill(pid, 0)` 行为都写成跨平台，
+  CI 负责在 Ubuntu 上持续验证；符号链接测试在无权限账户上会标 `skip` 而不是假装通过。
 
 ```bash
 node server.mjs        # 从 stdin 读 JSON-RPC，向 stdout 写响应；日志走 stderr
