@@ -6,7 +6,7 @@
   "type": "module",
   "bin": { "machine-facts": "./server.mjs" },
   "scripts": {
-    "test": "node --test tests/",
+    "test": "node --test tests/concurrency.test.mjs tests/doctor.test.mjs tests/facts.test.mjs tests/guards.test.mjs tests/lock.test.mjs tests/protocol.test.mjs tests/rules.test.mjs tests/server.test.mjs",
     "smoke": "node smoke.mjs",
     "doctor": "node doctor.mjs"
   },
